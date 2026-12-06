@@ -27,7 +27,8 @@ jeridf.mailbox-tasks/
 │   ├── mbx-tasks       # CalDAV + iCalendar client, `doctor`
 │   └── release         # Bump, test, commit, tag, (push + gh release)
 ├── tests/
-│   ├── model.test.mjs  # Offline Model.js tests
+│   ├── model.test.mjs  # Offline Model.js tests + due-input parity with the helper
+│   ├── ics_test.py     # Offline mbx-tasks tests (iCalendar, edits, conditional writes)
 │   ├── doctor.sh       # Read-only doctor run + faked failures
 │   └── live-crud.sh    # Creates/deletes a "ZZ plugin test" task on the server
 ├── specs/              # Planning and tracking (this folder)
@@ -93,7 +94,8 @@ scripts/mbx-tasks doctor
 
 ### Test Levels
 
-- **Unit (offline):** `tests/model.test.mjs` for Model.js
+- **Unit (offline):** `tests/model.test.mjs` for Model.js; `tests/ics_test.py` loads `scripts/mbx-tasks` via `SourceFileLoader`, pins `TZ=Europe/Berlin`, and fakes `fetch`/`put` to exercise update/toggle/create offline
+- **Parity:** `model.test.mjs` runs each due-input case through `parse_due_input` (python3) and asserts `dueInputValid` agrees; skipped if python3 is missing
 - **Setup:** `tests/doctor.sh` – read-only, happy path + faked failures
 - **Live:** `tests/live-crud.sh` – real server round trip
 
@@ -101,6 +103,7 @@ scripts/mbx-tasks doctor
 
 ```bash
 node tests/model.test.mjs   # offline, run by scripts/release
+python3 -I tests/ics_test.py  # offline, run by scripts/release
 bash tests/doctor.sh        # read-only
 bash tests/live-crud.sh     # touches the server
 ```
@@ -108,11 +111,11 @@ bash tests/live-crud.sh     # touches the server
 ### Coverage Targets
 
 - **Critical Paths:** due parsing, overdue logic, `edit_vtodo` preservation, ETag conflict handling
-- **Gap:** no offline tests for the Python iCalendar helpers yet
+- **Gap:** `list_tasks`/`doctor` XML parsing and HTTP error mapping are covered only by live tests
 
 ### Test Data
 
-- **Fixtures:** none yet; candidate – sample VTODO strings with VALARM, folded lines, escaped text
+- **Fixtures:** inline `SAMPLE` VTODO in `tests/ics_test.py` (VALARM, X- prop, CATEGORIES, escaped text, DTSTART/DUE)
 - **Live test data:** task titled "ZZ plugin test", created and deleted by the script
 
 ## Deployment
@@ -130,7 +133,7 @@ bash tests/live-crud.sh     # touches the server
 
 - **Versioning:** SemVer; annotated tag `vX.Y.Z` on `main`
 - **Changelog:** `## X.Y.Z – YYYY-MM-DD` section in `CHANGELOG.md`
-- **Release Steps:** `scripts/release X.Y.Z [--push]` – bumps `manifest.json`, runs offline tests, commits `chore(release): X.Y.Z`, tags, optionally pushes + `gh release`
+- **Release Steps:** `scripts/release X.Y.Z [--push]` – bumps `manifest.json`, runs both offline test files, commits `chore(release): X.Y.Z`, tags, optionally pushes + `gh release`
 - **Rollback Procedure:** users run `omarchy plugin update` after a fix release; or check out a previous tag in the plugin directory
 
 ## Monitoring and Observability
@@ -171,3 +174,5 @@ bash tests/live-crud.sh     # touches the server
 | 2026-12-06 | ETag `If-Match` + property-level edits | Never clobber remote changes or drop VALARMs | Full VTODO rewrite |
 | 2026-12-06 | `doctor` with ordered checks + `--json` | One tool for terminal and panel diagnostics | Separate panel-only checks |
 | 2026-12-06 | Local release script, no CI | Single maintainer, private repo | GitHub Actions |
+| 2026-12-06 | Release runs only offline tests; `doctor.sh`/`live-crud.sh` stay manual | They need `pass`, GPG, network, and `doctor.sh` output is read by eye; a release gate must be deterministic | Run `doctor.sh` in `scripts/release` |
+| 2026-12-06 | Python tests use stdlib `unittest`, no `.py` rename of the helper | Keeps zero deps and the helper's path stable for QML | pytest; renaming to `mbx_tasks.py` |

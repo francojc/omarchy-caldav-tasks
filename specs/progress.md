@@ -9,7 +9,7 @@
 ### Development Phase
 
 - **Current Phase:** Hardening (Phase 3 in `specs/planning.md`)
-- **Phase Progress:** 0% complete
+- **Phase Progress:** ~75% complete (offline tests done; fresh-machine install pending)
 - **Overall Project Progress:** Core feature set shipped (v1.1.0)
 
 ### Recent Accomplishments
@@ -17,11 +17,13 @@
 - v1.0.0 – bar widget, keyboard panel, CalDAV CRUD, ETag-safe writes, `pass` credentials, en/es – 2026-12-06
 - v1.1.0 – `mbx-tasks doctor`, in-panel setup checklist, `setup` error kind, install docs – 2026-12-06
 - `scripts/release` and tagging workflow – 2026-12-06
+- Offline tests for `mbx-tasks` (`tests/ics_test.py`, 53 tests) and due/sort edge cases + due-input parity in `tests/model.test.mjs` – 2026-12-06
+- Fresh-machine install checklist (`specs/install-checklist.md`) – 2026-12-06
 
 ### Active Work
 
-- [ ] Verify install on a second Omarchy machine – target: TBD
-- [ ] Add offline tests for iCalendar helpers in `scripts/mbx-tasks` – target: TBD
+- [ ] Verify install on a second Omarchy machine using `specs/install-checklist.md` – target: TBD
+- [x] ~~Add offline tests for iCalendar helpers in `scripts/mbx-tasks`~~ – 2026-12-06
 
 ## Milestone Tracking
 
@@ -33,7 +35,7 @@
 ### Upcoming Milestones
 
 - [ ] Fresh-machine install validated – Target: TBD
-- [ ] Offline test coverage for mbx-tasks helpers – Target: TBD
+- [x] ~~Offline test coverage for mbx-tasks helpers~~ – 2026-12-06
 - [ ] Decision on Phase 4 feature priorities – Target: TBD
 
 ### At-Risk Milestones
@@ -49,7 +51,9 @@
 
 ### Test Results
 
-- **Offline (`node tests/model.test.mjs`):** ok (2026-12-06)
+- **Offline (`node tests/model.test.mjs`):** ok (2026-12-06; also UTC, America/Los_Angeles, Pacific/Auckland)
+- **Offline (`python3 -I tests/ics_test.py`):** 53 tests ok (2026-12-06)
+- **Release gate:** `scripts/release` runs both offline files
 - **Setup (`bash tests/doctor.sh`):** read-only; run after any `doctor` change
 - **Live (`bash tests/live-crud.sh`):** run before releases that touch CalDAV writes
 - **Coverage:** not measured
@@ -94,14 +98,19 @@
    - **Effort to Resolve:** Medium
    - **Priority:** Low (split only when a feature requires it)
 
-2. **No offline tests for `scripts/mbx-tasks` parsing/editing**
-   - **Impact:** Regressions in `edit_vtodo`/fold/escape only show up in live tests
-   - **Effort to Resolve:** Small–medium
-   - **Priority:** Medium
+2. **iCalendar parsing is strict about `BEGIN:VTODO`/`END:VTODO` casing and whitespace**
+   - **Impact:** A server sending `begin:vtodo` or trailing spaces would make tasks silently disappear (not seen with Mailbox.org)
+   - **Effort to Resolve:** Small
+   - **Priority:** Low
+
+3. **`edit_vtodo` assumes upper-case keys in `changes`**
+   - **Impact:** A lower-case key would duplicate a property instead of replacing it; all current callers use upper case
+   - **Effort to Resolve:** Small
+   - **Priority:** Low
 
 ### Recently Resolved
 
-- None yet.
+- No offline tests for `scripts/mbx-tasks` parsing/editing – `tests/ics_test.py` – 2026-12-06
 
 ## Dependency Status
 
@@ -133,9 +142,9 @@
 
 ### Immediate Actions (Next 2 Weeks)
 
-- [ ] Run README install steps on a second machine and note any friction
-- [ ] Add `tests/ics.test.py` (or similar) for fold/unfold, escape, `edit_vtodo`
-- [ ] Decide whether `scripts/release` should also run `tests/doctor.sh`
+- [ ] Run `specs/install-checklist.md` on a second machine and log findings
+- [x] ~~Add `tests/ics_test.py` for fold/unfold, escape, `edit_vtodo`~~ – 2026-12-06
+- [x] ~~Decide whether `scripts/release` should also run `tests/doctor.sh`~~ – no; see Decision Log in `specs/implementation.md`
 
 ### Medium-term Goals (Next Month)
 
@@ -150,7 +159,7 @@
 
 ### Next Release
 
-- **Version:** 1.1.1 (fixes/tests) or 1.2.0 (if a feature lands)
+- **Version:** 1.1.1 (tests + release gate; changes in CHANGELOG `Unreleased`) or 1.2.0 (if a feature lands)
 - **Target Date:** TBD
 - **Included Features:** TBD
 - **Release Blockers:** None

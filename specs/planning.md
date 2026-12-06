@@ -76,10 +76,10 @@ Phases 1–2 are done (v1.0.0, v1.1.0 on 2026-12-06). The plan below covers main
 
 ### Phase 3: Hardening (next, ~1–2 weeks)
 
-- [ ] Fresh-machine install test (second Omarchy box) following README verbatim
-- [ ] Extend `tests/model.test.mjs` coverage for due parsing edge cases (timezones, all-day, `mañana`, `+N`)
-- [ ] Offline tests for `mbx-tasks` iCalendar helpers (fold/unfold, escape, `edit_vtodo` preserving VALARM)
-- [ ] Decide whether `tests/doctor.sh` should be part of `scripts/release`
+- [ ] Fresh-machine install test (second Omarchy box) following README verbatim – checklist in `specs/install-checklist.md`
+- [x] Extend `tests/model.test.mjs` coverage for due parsing edge cases (timezones, all-day, `mañana`, `+N`)
+- [x] Offline tests for `mbx-tasks` iCalendar helpers (fold/unfold, escape, `edit_vtodo` preserving VALARM)
+- [x] Decide whether `tests/doctor.sh` should be part of `scripts/release` – no (needs `pass`/GPG/network)
 
 ### Phase 4: Candidate Features (prioritize before starting)
 
@@ -133,7 +133,7 @@ Phases 1–2 are done (v1.0.0, v1.1.0 on 2026-12-06). The plan below covers main
 
 ### Quality Criteria
 
-- [ ] Offline tests cover Model.js and iCalendar helpers
+- [x] Offline tests cover Model.js and iCalendar helpers
 - [ ] No known data-loss or shell-hang bugs open
 - [x] README documents install, use, settings, limits, development, release
 

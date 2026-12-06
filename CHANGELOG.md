@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `tests/ics_test.py`: offline tests for the helper's iCalendar code – folding (including multi-byte text), escaping, date and due-input parsing, `edit_vtodo` keeping alarms and unknown properties, `If-Match`/`If-None-Match` writes, and update/toggle/create against a fake server.
+- `tests/model.test.mjs`: due-state edges (midnight, the 3-day window, year rollover), same-day sorting, and a check that the form's due validation accepts exactly what the helper accepts.
+- `specs/install-checklist.md` for validating a fresh-machine install.
+
+### Changed
+
+- `scripts/release` also runs `tests/ics_test.py`.
+
 ## 1.1.0 – 2026-12-06
 
 ### Added
