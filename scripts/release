@@ -34,7 +34,11 @@ if [[ $current != "$version" ]]; then
   echo "manifest.json: $current -> $version"
 fi
 
+# Offline only. tests/doctor.sh and tests/live-crud.sh need pass, GPG and the
+# network, and doctor.sh's output is read by eye: run them by hand before
+# releases that touch the helper's CalDAV or setup code.
 node tests/model.test.mjs
+python3 -I tests/ics_test.py
 
 if [[ -n $(git status --porcelain -- manifest.json CHANGELOG.md) ]]; then
   git add manifest.json CHANGELOG.md

@@ -98,13 +98,14 @@ See `CHANGELOG.md` for versions.
 Versions follow semver; each release is an annotated tag `vX.Y.Z` on `main`.
 
 1. Add a `## X.Y.Z – YYYY-MM-DD` section to `CHANGELOG.md` (leave it uncommitted or commit it, either works).
-2. `scripts/release X.Y.Z` – bumps `manifest.json`, runs the offline tests, commits `chore(release): X.Y.Z`, and tags `vX.Y.Z` with the changelog section as the tag message.
+2. `scripts/release X.Y.Z` – bumps `manifest.json`, runs the two offline test files (not `doctor.sh` or `live-crud.sh` – run those by hand when CalDAV or setup code changed), commits `chore(release): X.Y.Z`, and tags `vX.Y.Z` with the changelog section as the tag message.
 3. `scripts/release X.Y.Z --push` does the same, then pushes `main` and the tag and creates the GitHub release.
 
 ## Tests
 
 ```
-node tests/model.test.mjs      # offline
+node tests/model.test.mjs      # offline: Model.js, plus due-input parity with the helper
+python3 -I tests/ics_test.py   # offline: iCalendar helpers, edits, conditional writes
 bash tests/doctor.sh           # setup check: happy path + faked failures, read-only
 bash tests/live-crud.sh        # creates + deletes a "ZZ plugin test" task on the server
 ```
