@@ -46,7 +46,7 @@
 
 ### Build Health
 
-- **Last Successful Build:** n/a (interpreted); last release `v1.1.0` (`de83bdb`)
+- **Last Successful Build:** n/a (interpreted); last release `v1.1.1` (`f2f0298`)
 - **QML check:** `omarchy agent look plugin ~/.config/omarchy/plugins/jeridf.mailbox-tasks`
 
 ### Test Results
@@ -159,7 +159,7 @@
 
 ### Next Release
 
-- **Version:** 1.1.1 (tests + release gate; changes in CHANGELOG `Unreleased`) or 1.2.0 (if a feature lands)
+- **Version:** 1.1.2 (fixes) or 1.2.0 (if a feature lands)
 - **Target Date:** TBD
 - **Included Features:** TBD
 - **Release Blockers:** None
@@ -170,3 +170,4 @@
 |---------|------|-------------|
 | v1.0.0 | 2026-12-06 | Initial plugin: bar widget, panel, CalDAV CRUD, ETag-safe writes, en/es |
 | v1.1.0 | 2026-12-06 | `doctor`, setup checklist, `setup` error kind, install docs, release script |
+| v1.1.1 | 2026-12-06 | Offline `mbx-tasks` tests, due/sort edge tests, release runs both test files |
