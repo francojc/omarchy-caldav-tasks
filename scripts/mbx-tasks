@@ -1,0 +1,527 @@
+#!/usr/bin/env python3
+"""CalDAV VTODO helper for the jeridf.mailbox-tasks Omarchy plugin.
+
+Stdlib only. Credentials come from `pass` entries (never argv, never disk).
+Every command prints one JSON object on stdout:
+
+  {"ok": true, "tasks": [...]}            list / after any mutation
+  {"ok": false, "error": "...", "kind": "auth|network|conflict|input|server"}
+
+Usage:
+  mbx-tasks [--url URL] [--user-entry E] [--pass-entry E] list
+  mbx-tasks ... create  --summary S [--description D] [--due DUE] [--priority N]
+  mbx-tasks ... update  --href H [--summary S] [--description D] [--due DUE] [--priority N]
+  mbx-tasks ... toggle  --href H
+  mbx-tasks ... delete  --href H
+
+DUE accepts YYYY-MM-DD, "YYYY-MM-DD HH:MM" (local time), today, tomorrow,
++N (days from today), or "" to clear.
+"""
+
+import argparse
+import base64
+import datetime as dt
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+DEFAULT_URL = "https://dav.mailbox.org/caldav/MzU/"
+DEFAULT_USER_ENTRY = "MAILBOX/MAILBOX_USER"
+DEFAULT_PASS_ENTRY = "MAILBOX/MAILBOX_CALDAV_PASSWORD"
+
+TIMEOUT = 20
+MAX_BODY = 8 * 1024 * 1024
+MAX_TASKS = 1000
+MAX_SUMMARY = 500
+MAX_DESCRIPTION = 8000
+NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav"}
+
+
+class Fail(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+# ---- credentials -----------------------------------------------------------
+
+def pass_show(entry):
+    try:
+        out = subprocess.run(
+            ["pass", "show", entry],
+            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        raise Fail("auth", "`pass` is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        raise Fail("auth", "`pass` timed out (is the GPG agent waiting for a passphrase?)")
+    if out.returncode != 0:
+        raise Fail("auth", "Could not read %s from pass. Unlock GPG in a terminal (pass show %s) and refresh." % (entry, entry))
+    line = out.stdout.split("\n", 1)[0].strip()
+    if not line:
+        raise Fail("auth", "pass entry %s is empty" % entry)
+    return line
+
+
+# ---- HTTP ------------------------------------------------------------------
+
+class Dav:
+    def __init__(self, url, user, password):
+        if not url.startswith("https://"):
+            raise Fail("input", "Collection URL must be https://")
+        self.url = url if url.endswith("/") else url + "/"
+        parts = urllib.parse.urlsplit(self.url)
+        self.origin = "%s://%s" % (parts.scheme, parts.netloc)
+        self.path = parts.path
+        token = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
+        self.auth = "Basic " + token
+
+    def request(self, method, url, body=None, headers=None, ok=(200, 201, 204, 207)):
+        req = urllib.request.Request(url, data=body, method=method)
+        req.add_header("Authorization", self.auth)
+        req.add_header("User-Agent", "omarchy-mailbox-tasks/1.0")
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                data = resp.read(MAX_BODY + 1)
+                if len(data) > MAX_BODY:
+                    raise Fail("server", "Response too large")
+                return resp.status, dict(resp.headers), data
+        except urllib.error.HTTPError as e:
+            if e.code in ok:
+                return e.code, dict(e.headers), e.read(MAX_BODY)
+            if e.code in (401, 403):
+                raise Fail("auth", "mailbox.org rejected the credentials (HTTP %d)" % e.code)
+            if e.code == 412:
+                raise Fail("conflict", "Task changed on the server; refreshed, try again")
+            if e.code == 404:
+                raise Fail("conflict", "Task no longer exists on the server")
+            raise Fail("server", "Server error (HTTP %d)" % e.code)
+        except urllib.error.URLError as e:
+            raise Fail("network", "Network error: %s" % getattr(e, "reason", e))
+        except TimeoutError:
+            raise Fail("network", "Timed out talking to mailbox.org")
+
+    def href_url(self, href):
+        # Only resources directly inside the configured collection.
+        if not isinstance(href, str) or not href.startswith(self.path):
+            raise Fail("input", "Bad task reference")
+        name = href[len(self.path):]
+        if not re.fullmatch(r"[A-Za-z0-9._@%+-]{1,200}\.ics", name):
+            raise Fail("input", "Bad task reference")
+        return self.origin + href
+
+
+# ---- iCalendar -------------------------------------------------------------
+
+def unfold(text):
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"\n[ \t]", "", text).split("\n")
+
+
+def fold(line):
+    raw = line.encode("utf-8")
+    if len(raw) <= 75:
+        return line
+    out, cur, limit = [], b"", 75
+    for ch in line:
+        b = ch.encode("utf-8")
+        if len(cur) + len(b) > limit:
+            out.append(cur.decode("utf-8"))
+            cur, limit = b"", 74
+        cur += b
+    out.append(cur.decode("utf-8"))
+    return "\r\n ".join(out)
+
+
+def split_prop(line):
+    """'NAME;P=1:value' -> ('NAME', 'P=1', 'value'). Respects quoted params."""
+    quoted = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == ":" and not quoted:
+            head, value = line[:i], line[i + 1:]
+            name, _, params = head.partition(";")
+            return name.upper(), params, value
+    return line.upper(), "", ""
+
+
+def unescape(v):
+    return re.sub(r"\\([\\;,nN])", lambda m: "\n" if m.group(1) in "nN" else m.group(1), v)
+
+
+def escape(v):
+    return v.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\r\n", "\n").replace("\n", "\\n")
+
+
+def param(params, key):
+    for p in params.split(";"):
+        k, _, v = p.partition("=")
+        if k.upper() == key:
+            return v.strip('"')
+    return ""
+
+
+def utc_stamp(when=None):
+    return (when or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+
+
+def parse_ical_date(params, value):
+    """Return (date_str, time_str, epoch_ms, all_day) or None."""
+    value = value.strip()
+    try:
+        if param(params, "VALUE").upper() == "DATE" or re.fullmatch(r"\d{8}", value):
+            d = dt.datetime.strptime(value[:8], "%Y%m%d")
+            return d.strftime("%Y-%m-%d"), "", int(d.timestamp() * 1000), True
+        if value.endswith("Z"):
+            d = dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc).astimezone()
+        else:
+            d = dt.datetime.strptime(value[:15], "%Y%m%dT%H%M%S")
+            tzid = param(params, "TZID")
+            if tzid and ZoneInfo:
+                try:
+                    d = d.replace(tzinfo=ZoneInfo(tzid)).astimezone()
+                except Exception:
+                    d = d.astimezone()
+            else:
+                d = d.astimezone()
+        return d.strftime("%Y-%m-%d"), d.strftime("%H:%M"), int(d.timestamp() * 1000), False
+    except ValueError:
+        return None
+
+
+def parse_due_input(text):
+    """User due text -> ('DUE;VALUE=DATE', 'YYYYMMDD') / ('DUE', '...Z') / None (clear)."""
+    text = (text or "").strip().lower()
+    if not text:
+        return None
+    today = dt.date.today()
+    words = {"today": 0, "hoy": 0, "tomorrow": 1, "mañana": 1, "manana": 1}
+    if text in words:
+        return "DUE;VALUE=DATE", (today + dt.timedelta(days=words[text])).strftime("%Y%m%d")
+    m = re.fullmatch(r"\+(\d{1,3})d?", text)
+    if m:
+        return "DUE;VALUE=DATE", (today + dt.timedelta(days=int(m.group(1)))).strftime("%Y%m%d")
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ t](\d{1,2}):(\d{2}))?", text)
+    if not m:
+        raise Fail("input", "Due date must look like 2026-12-31, 2026-12-31 14:00, today, tomorrow or +3")
+    try:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if m.group(4) is None:
+            return "DUE;VALUE=DATE", dt.date(y, mo, d).strftime("%Y%m%d")
+        local = dt.datetime(y, mo, d, int(m.group(4)), int(m.group(5))).astimezone()
+        return "DUE", utc_stamp(local.astimezone(dt.timezone.utc))
+    except ValueError:
+        raise Fail("input", "That due date does not exist")
+
+
+def clean_text(v, limit, field):
+    v = (v or "").replace("\x00", "").strip()
+    if len(v) > limit:
+        raise Fail("input", "%s is too long (max %d characters)" % (field, limit))
+    return v
+
+
+def clean_priority(p):
+    if p is None or p == "":
+        return None
+    try:
+        n = int(p)
+    except ValueError:
+        raise Fail("input", "Priority must be 0-9")
+    if not 0 <= n <= 9:
+        raise Fail("input", "Priority must be 0-9")
+    return n
+
+
+def task_from_ics(href, etag, ics):
+    lines = unfold(ics)
+    inside, depth, props = False, 0, {}
+    for line in lines:
+        if line == "BEGIN:VTODO" and not inside:
+            inside = True
+            continue
+        if not inside or not line:
+            continue
+        if line.startswith("BEGIN:"):
+            depth += 1  # nested VALARM etc.
+            continue
+        if line.startswith("END:"):
+            if depth == 0:
+                break  # END:VTODO
+            depth -= 1
+            continue
+        if depth:
+            continue
+        name, params, value = split_prop(line)
+        props.setdefault(name, (params, value))
+    if not props:
+        return None
+    status = props.get("STATUS", ("", "NEEDS-ACTION"))[1].upper()
+    due = props.get("DUE")
+    parsed = parse_ical_date(*due) if due else None
+    try:
+        priority = int(props.get("PRIORITY", ("", "0"))[1] or 0)
+    except ValueError:
+        priority = 0
+    summary = unescape(props.get("SUMMARY", ("", ""))[1])[:MAX_SUMMARY]
+    desc = unescape(props.get("DESCRIPTION", ("", ""))[1])[:MAX_DESCRIPTION]
+    return {
+        "href": href,
+        "etag": etag or "",
+        "uid": props.get("UID", ("", ""))[1][:200],
+        "summary": summary,
+        "description": desc,
+        "status": status if status in ("NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED") else "NEEDS-ACTION",
+        "done": status in ("COMPLETED", "CANCELLED"),
+        "priority": max(0, min(9, priority)),
+        "dueDate": parsed[0] if parsed else "",
+        "dueTime": parsed[1] if parsed else "",
+        "dueEpoch": parsed[2] if parsed else 0,
+        "dueAllDay": parsed[3] if parsed else False,
+        "hasRecurrence": "RRULE" in props,
+    }
+
+
+def edit_vtodo(ics, changes, remove=()):
+    """Replace/insert/remove top-level VTODO properties, leaving everything else as is.
+
+    changes: {NAME: full_line}; remove: names to drop.
+    """
+    lines = unfold(ics)
+    out, depth, in_todo, done_names = [], 0, False, set()
+    drop = {n.upper() for n in remove} | set(changes)
+    for line in lines:
+        if line == "":
+            continue
+        if line == "BEGIN:VTODO" and not in_todo:
+            in_todo, depth = True, 0
+            out.append(line)
+            continue
+        if in_todo:
+            if line.startswith("BEGIN:"):
+                depth += 1
+            elif line.startswith("END:") and depth > 0:
+                depth -= 1
+            elif line == "END:VTODO" and depth == 0:
+                for name, newline in changes.items():
+                    if name not in done_names and newline is not None:
+                        out.append(newline)
+                in_todo = False
+                out.append(line)
+                continue
+            if depth == 0 and not line.startswith(("BEGIN:", "END:")):
+                name = split_prop(line)[0]
+                if name in drop:
+                    if name in changes and name not in done_names and changes[name] is not None:
+                        out.append(changes[name])
+                    done_names.add(name)
+                    continue
+        out.append(line)
+    return "\r\n".join(fold(l) for l in out) + "\r\n"
+
+
+# ---- operations -------------------------------------------------------------
+
+REPORT_BODY = b"""<?xml version="1.0" encoding="utf-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:getetag/><c:calendar-data/></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter>
+</c:calendar-query>"""
+
+
+def list_tasks(dav):
+    _, _, body = dav.request("REPORT", dav.url, REPORT_BODY, {
+        "Depth": "1", "Content-Type": "application/xml; charset=utf-8",
+    })
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        raise Fail("server", "Could not parse the server's reply")
+    tasks = []
+    for resp in root.findall("d:response", NS):
+        href_el = resp.find("d:href", NS)
+        data_el = resp.find(".//c:calendar-data", NS)
+        etag_el = resp.find(".//d:getetag", NS)
+        if href_el is None or data_el is None or not data_el.text:
+            continue
+        href = urllib.parse.unquote(href_el.text.strip())
+        task = task_from_ics(href, (etag_el.text or "").strip() if etag_el is not None else "", data_el.text)
+        if task:
+            tasks.append(task)
+        if len(tasks) >= MAX_TASKS:
+            break
+    return tasks
+
+
+def quoted(etag):
+    etag = (etag or "").strip()
+    if not etag:
+        return ""
+    return etag if etag.startswith(('"', 'W/"')) else '"%s"' % etag
+
+
+def fetch(dav, href):
+    status, headers, body = dav.request("GET", dav.href_url(href))
+    etag = next((v for k, v in headers.items() if k.lower() == "etag"), "")
+    return body.decode("utf-8", "replace"), etag
+
+
+def put(dav, href, ics, etag=None, create=False):
+    headers = {"Content-Type": "text/calendar; charset=utf-8"}
+    if create:
+        headers["If-None-Match"] = "*"
+    elif etag:
+        headers["If-Match"] = quoted(etag)
+    dav.request("PUT", dav.href_url(href), ics.encode("utf-8"), headers)
+
+
+def create_task(dav, a):
+    summary = clean_text(a.summary, MAX_SUMMARY, "Title")
+    if not summary:
+        raise Fail("input", "A task needs a title")
+    desc = clean_text(a.description, MAX_DESCRIPTION, "Notes")
+    due = parse_due_input(a.due)
+    prio = clean_priority(a.priority)
+    uid = str(uuid.uuid4())
+    now = utc_stamp()
+    lines = [
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//jeridf//omarchy-mailbox-tasks//EN",
+        "BEGIN:VTODO", "UID:" + uid, "DTSTAMP:" + now, "CREATED:" + now, "LAST-MODIFIED:" + now,
+        "SUMMARY:" + escape(summary), "STATUS:NEEDS-ACTION", "PERCENT-COMPLETE:0",
+    ]
+    if desc:
+        lines.append("DESCRIPTION:" + escape(desc))
+    if due:
+        lines.append("%s:%s" % due)
+    if prio:
+        lines.append("PRIORITY:%d" % prio)
+    lines += ["END:VTODO", "END:VCALENDAR"]
+    ics = "\r\n".join(fold(l) for l in lines) + "\r\n"
+    put(dav, dav.path + uid + ".ics", ics, create=True)
+
+
+def update_task(dav, a):
+    ics, etag = fetch(dav, a.href)
+    now = utc_stamp()
+    changes = {"DTSTAMP": "DTSTAMP:" + now, "LAST-MODIFIED": "LAST-MODIFIED:" + now}
+    remove = []
+    if a.summary is not None:
+        summary = clean_text(a.summary, MAX_SUMMARY, "Title")
+        if not summary:
+            raise Fail("input", "A task needs a title")
+        changes["SUMMARY"] = "SUMMARY:" + escape(summary)
+    if a.description is not None:
+        desc = clean_text(a.description, MAX_DESCRIPTION, "Notes")
+        if desc:
+            changes["DESCRIPTION"] = "DESCRIPTION:" + escape(desc)
+        else:
+            remove.append("DESCRIPTION")
+    if a.due is not None:
+        due = parse_due_input(a.due)
+        if due:
+            changes["DUE"] = "%s:%s" % due
+            # RFC 5545: DTSTART must not be after DUE. Drop a start that would be.
+            for line in unfold(ics):
+                n, p, v = split_prop(line)
+                if n == "DTSTART":
+                    start = re.sub(r"\D", "", v)[:8]
+                    if start and start > re.sub(r"\D", "", due[1])[:8]:
+                        remove.append("DTSTART")
+                    break
+        else:
+            remove.append("DUE")
+    if a.priority is not None:
+        prio = clean_priority(a.priority)
+        if prio:
+            changes["PRIORITY"] = "PRIORITY:%d" % prio
+        else:
+            remove.append("PRIORITY")
+    put(dav, a.href, edit_vtodo(ics, changes, remove), etag)
+
+
+def toggle_task(dav, a):
+    ics, etag = fetch(dav, a.href)
+    task = task_from_ics(a.href, etag, ics) or {}
+    now = utc_stamp()
+    changes = {"DTSTAMP": "DTSTAMP:" + now, "LAST-MODIFIED": "LAST-MODIFIED:" + now}
+    remove = []
+    if task.get("done"):
+        changes["STATUS"] = "STATUS:NEEDS-ACTION"
+        changes["PERCENT-COMPLETE"] = "PERCENT-COMPLETE:0"
+        remove.append("COMPLETED")
+    else:
+        changes["STATUS"] = "STATUS:COMPLETED"
+        changes["PERCENT-COMPLETE"] = "PERCENT-COMPLETE:100"
+        changes["COMPLETED"] = "COMPLETED:" + now
+    put(dav, a.href, edit_vtodo(ics, changes, remove), etag)
+
+
+def delete_task(dav, a):
+    _, etag = fetch(dav, a.href)
+    headers = {"If-Match": quoted(etag)} if etag else {}
+    dav.request("DELETE", dav.href_url(a.href), None, headers)
+
+
+# ---- entry -----------------------------------------------------------------
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="mbx-tasks")
+    ap.add_argument("--url", default=DEFAULT_URL)
+    ap.add_argument("--user-entry", default=DEFAULT_USER_ENTRY)
+    ap.add_argument("--pass-entry", default=DEFAULT_PASS_ENTRY)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    for name in ("create", "update"):
+        p = sub.add_parser(name)
+        if name == "update":
+            p.add_argument("--href", required=True)
+        p.add_argument("--summary", required=(name == "create"))
+        p.add_argument("--description")
+        p.add_argument("--due")
+        p.add_argument("--priority")
+    for name in ("toggle", "delete"):
+        p = sub.add_parser(name)
+        p.add_argument("--href", required=True)
+    a = ap.parse_args(argv)
+
+    try:
+        dav = Dav(a.url, pass_show(a.user_entry), pass_show(a.pass_entry))
+        error = None
+        try:
+            {"list": lambda: None, "create": create_task, "update": update_task,
+             "toggle": toggle_task, "delete": delete_task}[a.cmd](*(() if a.cmd == "list" else (dav, a)))
+        except Fail as f:
+            if f.kind != "conflict":
+                raise
+            error = f
+        tasks = list_tasks(dav)
+        if error:
+            print(json.dumps({"ok": False, "kind": error.kind, "error": str(error), "tasks": tasks}))
+            return 1
+        print(json.dumps({"ok": True, "tasks": tasks}))
+        return 0
+    except Fail as f:
+        print(json.dumps({"ok": False, "kind": f.kind, "error": str(f)}))
+        return 1
+    except Exception as e:  # never leak a traceback into the UI
+        print(json.dumps({"ok": False, "kind": "server", "error": "Unexpected error: %s" % type(e).__name__}))
+        print(repr(e), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

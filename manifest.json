@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "jeridf.mailbox-tasks",
+  "name": "Mailbox.org Tasks",
+  "version": "1.0.0",
+  "author": "jeridf",
+  "license": "MIT",
+  "description": "Your Mailbox.org (CalDAV) tasks in the bar: see what's due, add, edit, complete and delete without leaving the desktop.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Mailbox Tasks",
+    "description": "Mailbox.org tasks: list, add, edit, complete, delete",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "schema": [
+      {
+        "key": "badge",
+        "type": "enum",
+        "label": "Bar count",
+        "options": [
+          "due",
+          "open",
+          "none"
+        ],
+        "defaultValue": "due",
+        "description": "due counts overdue and due-today tasks, open counts every open task, none shows the icon alone."
+      },
+      {
+        "key": "refreshMinutes",
+        "type": "number",
+        "label": "Background refresh (minutes)",
+        "min": 0,
+        "max": 1440,
+        "step": 5,
+        "defaultValue": 15,
+        "description": "How often the bar count re-syncs with mailbox.org. 0 turns background refresh off; the panel still syncs when opened."
+      },
+      {
+        "key": "showCompleted",
+        "type": "boolean",
+        "label": "Show completed tasks",
+        "defaultValue": false
+      },
+      {
+        "key": "collectionUrl",
+        "type": "string",
+        "label": "CalDAV task collection URL",
+        "defaultValue": "https://dav.mailbox.org/caldav/MzU/"
+      },
+      {
+        "key": "userPassEntry",
+        "type": "string",
+        "label": "pass entry for the username",
+        "defaultValue": "MAILBOX/MAILBOX_USER"
+      },
+      {
+        "key": "passwordPassEntry",
+        "type": "string",
+        "label": "pass entry for the CalDAV password",
+        "defaultValue": "MAILBOX/MAILBOX_CALDAV_PASSWORD"
+      }
+    ]
+  }
+}

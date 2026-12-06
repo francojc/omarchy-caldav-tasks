@@ -1,0 +1,53 @@
+{
+  "bar.tooltipOpen": {
+    "one": "%1 open task",
+    "other": "%1 open tasks"
+  },
+  "bar.tooltipOverdue": "%1 open, %2 overdue",
+  "bar.tooltipAuth": "Can't read Mailbox.org credentials from pass",
+  "panel.title": "Tasks",
+  "panel.loading": "Syncing with mailbox.org…",
+  "panel.summary": {
+    "one": "%1 open",
+    "other": "%1 open"
+  },
+  "panel.summaryOverdue": "%1 open · %2 overdue",
+  "panel.refresh": "Refresh (r)",
+  "panel.add": "Add",
+  "panel.showDone": {
+    "one": "Show %1 completed (d)",
+    "other": "Show %1 completed (d)"
+  },
+  "panel.hideDone": "Hide completed (d)",
+  "panel.empty": "No tasks. Press n to add one.",
+  "panel.allDone": "All done. Press d to see completed tasks.",
+  "panel.hints": "n add · ␣ done · ↵ edit · x delete · d completed · r refresh",
+  "row.edit": "Edit (Enter)",
+  "row.delete": "Delete (x)",
+  "confirm.delete": "Delete “%1”?",
+  "confirm.cancel": "Keep",
+  "confirm.ok": "Delete",
+  "due.today": "Today",
+  "due.tomorrow": "Tomorrow",
+  "due.yesterday": "Yesterday",
+  "form.newTitle": "New task",
+  "form.editTitle": "Edit task",
+  "form.title": "TITLE",
+  "form.titlePlaceholder": "What needs doing?",
+  "form.due": "DUE",
+  "form.duePlaceholder": "2026-12-31, 2026-12-31 14:00, today, tomorrow, +3",
+  "form.priority": "PRIORITY",
+  "form.notes": "NOTES",
+  "form.notesPlaceholder": "Optional details",
+  "form.save": "Save",
+  "form.cancel": "Cancel",
+  "form.hints": "Tab next · ↵ save · Ctrl+↵ save from notes · Esc cancel",
+  "form.needTitle": "A task needs a title.",
+  "form.badDue": "Due date must look like 2026-12-31, 2026-12-31 14:00, today, tomorrow or +3.",
+  "prio.none": "None",
+  "prio.high": "High",
+  "prio.medium": "Medium",
+  "prio.low": "Low",
+  "error.generic": "Something went wrong talking to mailbox.org.",
+  "error.timeout": "mailbox.org took too long to answer."
+}

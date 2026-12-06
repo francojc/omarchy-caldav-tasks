@@ -1,0 +1,779 @@
+import QtQuick
+import QtQuick.Controls as QQC
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "Model.js" as Model
+
+// Mailbox.org Tasks: list, add, edit, complete and delete VTODOs in a
+// CalDAV collection. All network and credential work happens in
+// scripts/mbx-tasks, one process at a time, with argv only (no shell).
+//
+// Keys (list): j/k or arrows move, Space toggles done, Enter or e edits,
+// n or a adds, x or Delete deletes (then y/Enter to confirm), d shows or
+// hides completed tasks, r refreshes, Esc closes.
+// Keys (form): Tab moves between fields, Enter saves from a one-line field,
+// Ctrl+Enter saves from the notes, Esc cancels.
+Panel {
+  id: root
+  moduleName: "jeridf.mailbox-tasks"
+  ipcTarget: "jeridf.mailbox-tasks"
+  manageIpc: false
+
+  property var anchorItem: null
+  property var hostWidget: null
+  readonly property var barIdentity: hostWidget || root
+
+  // ---- settings (shell.json inline entry) ---------------------------------
+  readonly property string collectionUrl: String(setting("collectionUrl", "https://dav.mailbox.org/caldav/MzU/"))
+  readonly property string userEntry: String(setting("userPassEntry", "MAILBOX/MAILBOX_USER"))
+  readonly property string passEntry: String(setting("passwordPassEntry", "MAILBOX/MAILBOX_CALDAV_PASSWORD"))
+  // Background refresh for the bar count. 0 turns it off; the panel still
+  // syncs whenever it opens.
+  readonly property int refreshMinutes: Math.max(0, Math.min(1440, Number(setting("refreshMinutes", 15)) || 0))
+
+  // ---- data ---------------------------------------------------------------
+  property var tasks: []
+  property bool loaded: false
+  property bool busy: false
+  property string errorText: ""
+  property bool authFailed: false
+  property real lastSync: 0
+  property string pendingKind: ""
+  property date now: new Date()
+
+  property bool showDone: setting("showCompleted", false) === true
+  readonly property var visible_: Model.visibleTasks(tasks, showDone)
+  readonly property var tally: Model.counts(tasks, now)
+  readonly property int openCount: tally.open
+  readonly property int overdueCount: tally.overdue
+  readonly property int todayCount: tally.today
+  readonly property int doneCount: tasks.length - openCount
+
+  // ---- UI state -----------------------------------------------------------
+  property string mode: "list"          // "list" | "form"
+  property int cursorIndex: 0
+  property string confirmHref: ""
+  property string confirmSummary: ""
+  property string editingHref: ""
+  property string formPriority: "none"
+  property string formError: ""
+  property bool returnPressed: false
+
+  readonly property var labelLocale: Qt.locale(Commons.I18n.formatLocale)
+  readonly property color fg: Commons.Color.popups.text
+  readonly property color dim: Util.alpha(Commons.Color.popups.text, 0.55)
+  readonly property int rowHeight: Style.space(34)
+  readonly property int maxRows: 9
+
+  readonly property string helperPath: {
+    var url = String(Qt.resolvedUrl("scripts/mbx-tasks"))
+    var raw = url.replace(/^file:\/\//, "")
+    try { return decodeURIComponent(raw) } catch (e) { return raw }
+  }
+
+  onVisible_Changed: cursorIndex = Model.clampIndex(cursorIndex, visible_.length)
+
+  // ---- lifecycle ----------------------------------------------------------
+  function open() {
+    root.now = new Date()
+    root.mode = "list"
+    root.confirmHref = ""
+    root.controller.show()
+    // A sync on every open, unless one just happened.
+    if (!root.busy && Date.now() - root.lastSync > 30000) refresh()
+  }
+
+  function close() {
+    root.confirmHref = ""
+    root.mode = "list"
+    root.controller.hide()
+  }
+
+  function toggle() {
+    if (root.opened) root.close()
+    else root.open()
+  }
+
+  function switchPanel(direction) {
+    if (root.bar && typeof root.bar.switchPanelFrom === "function")
+      return root.bar.switchPanelFrom(root.barIdentity, direction)
+    return false
+  }
+
+  // ---- helper process -----------------------------------------------------
+  function run(args, kind) {
+    if (helper.running) return false
+    root.busy = true
+    root.pendingKind = kind
+    helper.command = ["python3", "-I", root.helperPath,
+                      "--url", root.collectionUrl,
+                      "--user-entry", root.userEntry,
+                      "--pass-entry", root.passEntry].concat(args)
+    helper.running = true
+    watchdog.restart()
+    return true
+  }
+
+  function finish(text) {
+    watchdog.stop()
+    var r = Model.parseResult(text)
+    if (r.tasks) {
+      root.tasks = r.tasks
+      root.loaded = true
+      root.lastSync = Date.now()
+    }
+    root.now = new Date()
+    if (r.ok) {
+      root.errorText = ""
+      root.authFailed = false
+      if (root.pendingKind === "save") root.mode = "list"
+    } else {
+      root.authFailed = r.kind === "auth"
+      if (root.pendingKind === "save" && r.kind === "input") root.formError = r.error
+      else root.errorText = r.error || strings.t("error.generic")
+      if (root.pendingKind === "save" && r.kind === "conflict") root.mode = "list"
+    }
+    root.busy = false
+    root.pendingKind = ""
+  }
+
+  function refresh() {
+    run(["list"], "list")
+  }
+
+  Process {
+    id: helper
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finish(text)
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("mailbox-tasks:", line) }
+    }
+  }
+
+  Timer {
+    id: watchdog
+    interval: 90000
+    onTriggered: {
+      if (!helper.running) return
+      helper.running = false
+      root.errorText = strings.t("error.timeout")
+      root.busy = false
+    }
+  }
+
+  Timer {
+    id: backgroundRefresh
+    running: root.refreshMinutes > 0
+    repeat: true
+    triggeredOnStart: true
+    interval: Math.max(1, root.refreshMinutes) * 60000
+    onTriggered: if (!root.busy && root.mode === "list") root.refresh()
+  }
+
+  // Keeps "today"/"overdue" honest across midnight without a sync.
+  Timer {
+    running: true
+    repeat: true
+    interval: 60000
+    onTriggered: root.now = new Date()
+  }
+
+  // ---- actions ------------------------------------------------------------
+  function currentTask() {
+    return cursorIndex >= 0 && cursorIndex < visible_.length ? visible_[cursorIndex] : null
+  }
+
+  function toggleDone(task) {
+    if (!task || root.busy) return
+    // Flip it locally first so the click lands at once; the helper's list
+    // replaces this either way.
+    var copy = []
+    for (var i = 0; i < tasks.length; i++) {
+      var t = tasks[i]
+      if (t.href === task.href) {
+        var flipped = {}
+        for (var k in t) flipped[k] = t[k]
+        flipped.done = !t.done
+        copy.push(flipped)
+      } else copy.push(t)
+    }
+    root.tasks = copy
+    run(["toggle", "--href", task.href], "toggle")
+  }
+
+  function askDelete(task) {
+    if (!task || root.busy) return
+    root.confirmHref = task.href
+    root.confirmSummary = task.summary
+  }
+
+  function confirmDelete() {
+    if (!root.confirmHref) return
+    var href = root.confirmHref
+    root.confirmHref = ""
+    run(["delete", "--href", href], "delete")
+  }
+
+  function cancelDelete() { root.confirmHref = "" }
+
+  function startCreate() { openForm(null) }
+  function startEdit(task) { if (task) openForm(task) }
+
+  function openForm(task) {
+    if (root.busy) return
+    root.confirmHref = ""
+    root.editingHref = task ? task.href : ""
+    root.formPriority = task ? Model.priorityLevel(task.priority) : "none"
+    root.formError = ""
+    root.mode = "form"
+    Qt.callLater(function() {
+      var c = panel.loadedContent
+      if (!c) return
+      c.titleField.text = task ? task.summary : ""
+      c.dueField.text = task ? Model.dueInput(task) : ""
+      c.notesField.text = task ? task.description : ""
+      c.titleField.selectAll()
+      c.titleField.forceActiveFocus()
+      // Opened straight into the form, the panel takes the keyboard after
+      // this runs and hands focus to the list; take it back once it has.
+      titleRefocus.restart()
+    })
+  }
+
+  Timer {
+    id: titleRefocus
+    interval: 120
+    onTriggered: {
+      var c = panel.loadedContent
+      if (c && root.mode === "form" && !c.dueField.activeFocus && !c.notesField.activeFocus)
+        c.titleField.forceActiveFocus()
+    }
+  }
+
+  function cancelForm() {
+    root.mode = "list"
+    root.formError = ""
+    Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
+  }
+
+  function saveForm() {
+    var c = panel.loadedContent
+    if (!c || root.busy) return
+    var summary = String(c.titleField.text).trim()
+    if (summary === "") { root.formError = strings.t("form.needTitle"); c.titleField.forceActiveFocus(); return }
+    if (!Model.dueInputValid(c.dueField.text)) { root.formError = strings.t("form.badDue"); c.dueField.forceActiveFocus(); return }
+    root.formError = ""
+    run(Model.saveArgs(root.editingHref, {
+      summary: summary,
+      description: c.notesField.text,
+      due: c.dueField.text,
+      priorityLevel: root.formPriority
+    }), "save")
+    Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
+  }
+
+  // ---- display helpers ----------------------------------------------------
+  function dueLabel(task) {
+    if (!task.dueDate) return ""
+    var p = task.dueDate.split("-")
+    var d = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]), 12)
+    var today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12)
+    var days = Math.round((d - today) / 86400000)
+    var day = days === 0 ? strings.t("due.today")
+      : days === 1 ? strings.t("due.tomorrow")
+      : days === -1 ? strings.t("due.yesterday")
+      : d.toLocaleDateString(labelLocale, Math.abs(days) < 7 ? "ddd" : (d.getFullYear() === now.getFullYear() ? "d MMM" : "d MMM yyyy"))
+    if (task.dueTime && !task.dueAllDay) {
+      var tp = task.dueTime.split(":")
+      var t = new Date(2000, 0, 1, Number(tp[0]), Number(tp[1]))
+      return day + " " + t.toLocaleTimeString(labelLocale, Locale.ShortFormat)
+    }
+    return day
+  }
+
+  function dueColor(task) {
+    if (task.done) return root.dim
+    var s = Model.dueState(task, now)
+    if (s === "overdue") return Commons.Color.urgent
+    if (s === "today") return Commons.Color.accent
+    if (s === "soon") return Commons.Color.warning
+    return root.dim
+  }
+
+  function priorityColor(p) {
+    var level = Model.priorityLevel(p)
+    if (level === "high") return Commons.Color.urgent
+    if (level === "medium") return Commons.Color.warning
+    return root.dim
+  }
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  // ---- panel --------------------------------------------------------------
+  KeyboardPanel {
+    id: panel
+    anchorItem: root.anchorItem
+    owner: root.barIdentity
+    bar: root.bar
+    open: root.opened
+    centerOnBar: false
+    focusTarget: panel.loadedContent
+    contentWidth: panel.fittedContentWidth(Style.space(460))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight)
+
+    content: PanelKeyCatcher {
+      id: keys
+      property alias titleField: titleField
+      property alias dueField: dueField
+      property alias notesField: notesField
+
+      anchors.fill: parent
+      implicitHeight: root.mode === "form" ? formColumn.implicitHeight : listColumn.implicitHeight
+      blocked: root.mode === "form"
+
+      onMoveRequested: function(dx, dy) {
+        if (dy !== 0 && !root.confirmHref) {
+          root.cursorIndex = Model.clampIndex(root.cursorIndex + dy, root.visible_.length)
+          listView.positionViewAtIndex(root.cursorIndex, ListView.Contain)
+        }
+      }
+      onReturnRequested: root.returnPressed = true
+      onActivateRequested: function(mods) {
+        var wasReturn = root.returnPressed
+        root.returnPressed = false
+        if (root.confirmHref) { if (wasReturn) root.confirmDelete(); return }
+        if (wasReturn) root.startEdit(root.currentTask())
+        else root.toggleDone(root.currentTask())
+      }
+      onDeleteRequested: if (!root.confirmHref) root.askDelete(root.currentTask())
+      onCloseRequested: {
+        if (root.confirmHref) root.cancelDelete()
+        else root.close()
+      }
+      onTabRequested: function(direction) { root.switchPanel(direction) }
+      onTextKey: function(t) {
+        if (root.confirmHref) {
+          if (t === "y" || t === "Y") root.confirmDelete()
+          else if (t === "n" || t === "N") root.cancelDelete()
+          return
+        }
+        if (t === "n" || t === "a") root.startCreate()
+        else if (t === "e") root.startEdit(root.currentTask())
+        else if (t === "r") root.refresh()
+        else if (t === "d") root.showDone = !root.showDone
+      }
+
+      // ================= LIST =================
+      Column {
+        id: listColumn
+        visible: root.mode === "list"
+        width: parent.width
+        spacing: Style.space(8)
+
+        // Header
+        Item {
+          width: parent.width
+          height: Math.max(headerText.implicitHeight, headerButtons.implicitHeight)
+
+          Column {
+            id: headerText
+            anchors.left: parent.left
+            anchors.right: headerButtons.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(2)
+
+            PlainText {
+              width: parent.width
+              text: strings.t("panel.title")
+              font.pixelSize: Style.font.heading
+              font.bold: true
+            }
+            PlainText {
+              width: parent.width
+              color: root.overdueCount > 0 ? Commons.Color.urgent : root.dim
+              font.pixelSize: Style.font.caption
+              text: !root.loaded ? (root.busy ? strings.t("panel.loading") : "")
+                : root.overdueCount > 0
+                  ? strings.t("panel.summaryOverdue").arg(Commons.I18n.formatNumber(root.openCount)).arg(Commons.I18n.formatNumber(root.overdueCount))
+                  : strings.tn("panel.summary", root.openCount).arg(Commons.I18n.formatNumber(root.openCount))
+            }
+          }
+
+          Row {
+            id: headerButtons
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(4)
+
+            Button {
+              iconText: root.showDone ? "󰈉" : "󰈈"
+              tooltipText: root.showDone ? strings.t("panel.hideDone") : strings.tn("panel.showDone", root.doneCount).arg(Commons.I18n.formatNumber(root.doneCount))
+              horizontalPadding: Style.space(6)
+              onClicked: root.showDone = !root.showDone
+            }
+            Button {
+              iconText: "󰑐"
+              iconSpinning: root.busy
+              tooltipText: strings.t("panel.refresh")
+              horizontalPadding: Style.space(6)
+              onClicked: root.refresh()
+            }
+            Button {
+              iconText: "󰐕"
+              text: strings.t("panel.add")
+              bordered: true
+              onClicked: root.startCreate()
+            }
+          }
+        }
+
+        PanelSeparator { width: parent.width }
+
+        // Empty / error states
+        PlainText {
+          visible: root.loaded && root.visible_.length === 0
+          width: parent.width
+          horizontalAlignment: Text.AlignHCenter
+          topPadding: Style.space(14)
+          bottomPadding: Style.space(14)
+          color: root.dim
+          text: root.doneCount > 0 && !root.showDone ? strings.t("panel.allDone") : strings.t("panel.empty")
+        }
+
+        ListView {
+          id: listView
+          width: parent.width
+          height: Math.min(root.visible_.length, root.maxRows) * root.rowHeight
+          visible: root.visible_.length > 0
+          model: root.visible_
+          clip: true
+          interactive: contentHeight > height
+          boundsBehavior: Flickable.StopAtBounds
+          QQC.ScrollBar.vertical: QQC.ScrollBar { policy: listView.interactive ? QQC.ScrollBar.AsNeeded : QQC.ScrollBar.AlwaysOff }
+
+          delegate: Item {
+            id: row
+            required property var modelData
+            required property int index
+            readonly property bool hot: root.cursorIndex === index
+            readonly property string due: root.dueLabel(modelData)
+            width: ListView.view.width
+            height: root.rowHeight
+
+            Rectangle {
+              anchors.fill: parent
+              radius: Style.cornerRadius
+              color: row.hot ? Style.hoverFill : "transparent"
+            }
+
+            MouseArea {
+              anchors.fill: parent
+              hoverEnabled: true
+              acceptedButtons: Qt.LeftButton | Qt.RightButton
+              onEntered: root.cursorIndex = row.index
+              onClicked: function(m) {
+                if (m.button === Qt.RightButton) root.toggleDone(row.modelData)
+                else root.startEdit(row.modelData)
+              }
+            }
+
+            // checkbox
+            Text {
+              id: check
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(6)
+              anchors.verticalCenter: parent.verticalCenter
+              text: row.modelData.done ? "󰄵" : "󰄱"
+              color: row.modelData.done ? Commons.Color.accent : (checkMouse.containsMouse ? Commons.Color.accent : root.fg)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.icon
+
+              MouseArea {
+                id: checkMouse
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onEntered: root.cursorIndex = row.index
+                onClicked: root.toggleDone(row.modelData)
+              }
+            }
+
+            PlainText {
+              id: title
+              anchors.left: check.right
+              anchors.leftMargin: Style.space(8)
+              anchors.right: meta.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: row.modelData.summary
+              color: row.modelData.done ? root.dim : root.fg
+              font.strikeout: row.modelData.done
+            }
+
+            Row {
+              id: meta
+              anchors.right: actions.left
+              anchors.rightMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+
+              PlainText {
+                visible: row.modelData.description !== ""
+                anchors.verticalCenter: parent.verticalCenter
+                text: "󱇗"
+                color: root.dim
+              }
+              PlainText {
+                visible: row.due !== ""
+                anchors.verticalCenter: parent.verticalCenter
+                text: row.due
+                color: root.dueColor(row.modelData)
+                font.pixelSize: Style.font.bodySmall
+              }
+              PlainText {
+                visible: row.modelData.priority > 0
+                anchors.verticalCenter: parent.verticalCenter
+                text: "󰈻"
+                color: root.priorityColor(row.modelData.priority)
+              }
+            }
+
+            Row {
+              id: actions
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              // Kept laid out so titles don't jump when the cursor moves.
+              opacity: row.hot ? 1 : 0
+              enabled: row.hot
+              spacing: 0
+
+              Button {
+                iconText: "󰏫"
+                tooltipText: strings.t("row.edit")
+                horizontalPadding: Style.space(5)
+                onClicked: root.startEdit(row.modelData)
+              }
+              Button {
+                iconText: "󰧧"
+                tooltipText: strings.t("row.delete")
+                horizontalPadding: Style.space(5)
+                onClicked: root.askDelete(row.modelData)
+              }
+            }
+          }
+        }
+
+        // Delete confirmation, inline under the list.
+        Rectangle {
+          visible: root.confirmHref !== ""
+          width: parent.width
+          height: confirmRow.implicitHeight + Style.space(12)
+          radius: Style.cornerRadius
+          color: Util.alpha(Commons.Color.urgent, 0.14)
+          border.color: Util.alpha(Commons.Color.urgent, 0.6)
+          border.width: Style.normalBorderWidth
+
+          Item {
+            id: confirmRow
+            anchors.fill: parent
+            anchors.margins: Style.space(6)
+            implicitHeight: Math.max(confirmText.implicitHeight, confirmButtons.implicitHeight)
+
+            PlainText {
+              id: confirmText
+              anchors.left: parent.left
+              anchors.right: confirmButtons.left
+              anchors.rightMargin: Style.space(8)
+              anchors.verticalCenter: parent.verticalCenter
+              text: strings.t("confirm.delete").arg(root.confirmSummary)
+            }
+            Row {
+              id: confirmButtons
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(6)
+              Button { text: strings.t("confirm.cancel"); bordered: true; onClicked: root.cancelDelete() }
+              Button {
+                text: strings.t("confirm.ok")
+                bordered: true
+                foreground: Commons.Color.urgent
+                onClicked: root.confirmDelete()
+              }
+            }
+          }
+        }
+
+        PlainText {
+          visible: root.errorText !== ""
+          width: parent.width
+          wrapMode: Text.WordWrap
+          elide: Text.ElideNone
+          color: Commons.Color.urgent
+          font.pixelSize: Style.font.bodySmall
+          text: "󰧠 " + root.errorText
+        }
+
+        PlainText {
+          width: parent.width
+          color: Util.alpha(Commons.Color.popups.text, 0.4)
+          font.pixelSize: Style.font.caption
+          horizontalAlignment: Text.AlignHCenter
+          text: strings.t("panel.hints")
+        }
+      }
+
+      // ================= FORM =================
+      Column {
+        id: formColumn
+        visible: root.mode === "form"
+        width: parent.width
+        spacing: Style.space(6)
+
+        PlainText {
+          width: parent.width
+          text: root.editingHref ? strings.t("form.editTitle") : strings.t("form.newTitle")
+          font.pixelSize: Style.font.heading
+          font.bold: true
+          bottomPadding: Style.space(4)
+        }
+
+        PlainText { text: strings.t("form.title"); color: root.dim; font.pixelSize: Style.font.caption }
+        TextField {
+          id: titleField
+          width: parent.width
+          placeholderText: strings.t("form.titlePlaceholder")
+          maximumLength: 500
+          KeyNavigation.tab: dueField
+          Keys.onPressed: function(e) { formKeys.handle(e, true) }
+        }
+
+        PlainText { text: strings.t("form.due"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
+        TextField {
+          id: dueField
+          width: parent.width
+          placeholderText: strings.t("form.duePlaceholder")
+          maximumLength: 40
+          KeyNavigation.tab: priorityGroup
+          KeyNavigation.backtab: titleField
+          color: Model.dueInputValid(text) ? Commons.Color.foreground : Commons.Color.urgent
+          Keys.onPressed: function(e) { formKeys.handle(e, true) }
+        }
+
+        PlainText { text: strings.t("form.priority"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
+        ButtonGroup {
+          id: priorityGroup
+          value: root.formPriority
+          options: [
+            { value: "none", label: strings.t("prio.none") },
+            { value: "high", label: strings.t("prio.high"), icon: "󰈻" },
+            { value: "medium", label: strings.t("prio.medium"), icon: "󰈻" },
+            { value: "low", label: strings.t("prio.low"), icon: "󰈻" }
+          ]
+          onChanged: function(v) { root.formPriority = v }
+          KeyNavigation.tab: notesField
+          KeyNavigation.backtab: dueField
+          Keys.onEscapePressed: root.cancelForm()
+        }
+
+        PlainText { text: strings.t("form.notes"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
+        QQC.ScrollView {
+          width: parent.width
+          height: Style.space(96)
+
+          QQC.TextArea {
+            id: notesField
+            wrapMode: TextEdit.Wrap
+            textFormat: TextEdit.PlainText
+            placeholderText: strings.t("form.notesPlaceholder")
+            placeholderTextColor: Qt.darker(Commons.Color.foreground, 1.6)
+            color: Commons.Color.foreground
+            selectionColor: Style.selectionFill
+            selectedTextColor: Commons.Color.foreground
+            font.family: Style.font.family
+            font.pixelSize: Style.font.body
+            leftPadding: Style.spacing.controlPaddingX
+            rightPadding: Style.spacing.controlPaddingX
+            topPadding: Style.spacing.inputPaddingY
+            bottomPadding: Style.spacing.inputPaddingY
+            KeyNavigation.priority: KeyNavigation.BeforeItem
+            KeyNavigation.tab: saveButton
+            KeyNavigation.backtab: priorityGroup
+            Keys.onPressed: function(e) { formKeys.handle(e, false) }
+            background: BorderSurface {
+              color: Style.controlFill(notesField.activeFocus, notesField.hovered, Commons.Color.foreground, Commons.Color.accent)
+              borderSpec: Border.controlSpec(notesField.activeFocus ? "focus" : (notesField.hovered ? "hover-cursor" : "normal"), Commons.Color.foreground, Commons.Color.accent)
+              radius: Style.cornerRadius
+            }
+          }
+        }
+
+        PlainText {
+          visible: root.formError !== "" || (root.errorText !== "" && root.mode === "form")
+          width: parent.width
+          wrapMode: Text.WordWrap
+          elide: Text.ElideNone
+          color: Commons.Color.urgent
+          font.pixelSize: Style.font.bodySmall
+          text: root.formError || root.errorText
+        }
+
+        Item {
+          width: parent.width
+          height: formButtons.implicitHeight + Style.space(6)
+
+          Row {
+            id: formButtons
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            spacing: Style.space(6)
+            Button {
+              text: strings.t("form.cancel")
+              bordered: true
+              focusable: true
+              onClicked: root.cancelForm()
+              Keys.onEscapePressed: root.cancelForm()
+            }
+            Button {
+              id: saveButton
+              iconText: root.busy ? "󰝲" : "󰄬"
+              iconSpinning: root.busy
+              text: strings.t("form.save")
+              bordered: true
+              selected: true
+              focusable: true
+              KeyNavigation.backtab: notesField
+              KeyNavigation.tab: titleField
+              onClicked: root.saveForm()
+              Keys.onEscapePressed: root.cancelForm()
+            }
+          }
+        }
+
+        PlainText {
+          width: parent.width
+          color: Util.alpha(Commons.Color.popups.text, 0.4)
+          font.pixelSize: Style.font.caption
+          horizontalAlignment: Text.AlignHCenter
+          text: strings.t("form.hints")
+        }
+
+        QtObject {
+          id: formKeys
+          function handle(e, singleLine) {
+            if (e.key === Qt.Key_Escape) { root.cancelForm(); e.accepted = true }
+            else if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter)
+                     && (singleLine || (e.modifiers & Qt.ControlModifier))) {
+              root.saveForm(); e.accepted = true
+            }
+          }
+        }
+      }
+    }
+  }
+}
