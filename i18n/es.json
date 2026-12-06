@@ -52,5 +52,13 @@
   "prio.medium": "Media",
   "prio.low": "Baja",
   "error.generic": "Algo falló al comunicarse con mailbox.org.",
-  "error.timeout": "mailbox.org tardó demasiado en responder."
+  "error.timeout": "mailbox.org tardó demasiado en responder.",
+  "setup.title": "Falta configuración",
+  "setup.checking": "Comprobando la configuración…",
+  "setup.useSuggested": "Usar esta lista",
+  "setup.terminal": "Comprobar en terminal",
+  "setup.terminalTip": "Ejecuta la comprobación en una terminal, donde GPG puede pedir tu frase de contraseña",
+  "setup.recheck": "Volver a comprobar",
+  "setup.badSettings": "Un ajuste del plugin tiene un formato inesperado; revisa collectionUrl y los nombres de las entradas de pass.",
+  "setup.hints": "u usar la lista sugerida · t comprobar en terminal · r volver a comprobar · Esc cerrar"
 }

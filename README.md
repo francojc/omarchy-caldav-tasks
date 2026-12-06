@@ -2,6 +2,33 @@
 
 Omarchy bar widget + keyboard panel for the Tasks list in a Mailbox.org account, over CalDAV (VTODO). Lists, adds, edits, completes, and deletes tasks.
 
+## Install on a new machine
+
+The repo is private, so the machine needs an SSH key that GitHub accepts (`ssh -T git@github.com` should greet you).
+
+```
+omarchy plugin add git@github.com:francojc/omarchy-mailbox-tasks.git --section right
+~/.config/omarchy/plugins/jeridf.mailbox-tasks/scripts/mbx-tasks doctor
+```
+
+`doctor` walks the requirements in order, stops at the first one that's missing, and prints the fix. Run it again after each fix until everything shows ✓. Run from a terminal, it also lets GPG ask for your passphrase, which unlocks `pass` for the session.
+
+| # | Check | Typical fix on a fresh machine |
+| --- | --- | --- |
+| 1 | Python 3.9+ | Comes with Omarchy |
+| 2 | `pass` installed | `omarchy-pkg-add pass` |
+| 3 | GnuPG installed | Comes with `pass` |
+| 4 | Password store at `~/.password-store` (or `$PASSWORD_STORE_DIR`) | Clone or copy your store |
+| 5 | The two `pass` entries | Come with the store; otherwise `pass insert MAILBOX/MAILBOX_USER` and `pass insert MAILBOX/MAILBOX_CALDAV_PASSWORD` |
+| 6 | GPG secret key for the store's `.gpg-id` | `gpg --import private-key.asc`, then `gpg --edit-key <id> trust` – do this one by hand |
+| 7 | Credentials decrypt | Unlock GPG once (running `doctor` in a terminal does it) |
+| 8 | Mailbox.org accepts the login | Check the password; with two-factor login, CalDAV may need an app password |
+| 9 | Tasks collection exists | If the URL is wrong, `doctor` lists your task lists and prints the `omarchy bar set … collectionUrl …` command |
+
+The panel does the same check on its own: when a sync fails for a reason the setup could explain, it shows the checklist instead of the task list, with buttons to use a suggested collection (`u`), run the check in a terminal (`t`), or check again (`r`).
+
+Update later with `omarchy plugin update jeridf.mailbox-tasks`.
+
 ## How it works
 
 - `scripts/mbx-tasks` – stdlib-only Python CalDAV client. Reads the username and password from `pass` (same entries as `~/.config/vdirsyncer/config`), so no secret lives in the plugin or on argv. Every call prints JSON and returns the fresh task list.
@@ -50,11 +77,12 @@ Network: HTTPS to the configured collection only, 20 s timeout, 8 MiB response c
 
 - Recurring tasks (RRULE) are toggled as a single item; no next-occurrence rollover.
 - Subtasks, categories, and start dates are kept but not shown or edited.
-- If GPG is locked, the bar shows a key icon; run `pass show MAILBOX/MAILBOX_USER` in a terminal once, then refresh.
+- If GPG is locked, the bar shows a key icon; press `t` in the panel (or run `doctor` in a terminal), then refresh.
 
 ## Tests
 
 ```
 node tests/model.test.mjs      # offline
+bash tests/doctor.sh           # setup check: happy path + faked failures, read-only
 bash tests/live-crud.sh        # creates + deletes a "ZZ plugin test" task on the server
 ```

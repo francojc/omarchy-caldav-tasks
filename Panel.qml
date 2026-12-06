@@ -41,7 +41,21 @@ Panel {
   property bool authFailed: false
   property real lastSync: 0
   property string pendingKind: ""
+  property string errorKind: ""
   property date now: new Date()
+
+  // ---- setup check (mbx-tasks doctor) -------------------------------------
+  // Runs when a sync fails for a reason the environment could explain, and
+  // turns the panel into a checklist of what's missing and how to fix it.
+  property var doctorReport: null
+  property bool doctorRunning: false
+  readonly property bool setupProblem: !!doctorReport && !doctorReport.ok
+  readonly property var firstFailure: {
+    if (!doctorReport) return null
+    for (var i = 0; i < doctorReport.checks.length; i++)
+      if (doctorReport.checks[i].status === "fail") return doctorReport.checks[i]
+    return null
+  }
 
   property bool showDone: setting("showCompleted", false) === true
   readonly property var visible_: Model.visibleTasks(tasks, showDone)
@@ -107,10 +121,7 @@ Panel {
     if (helper.running) return false
     root.busy = true
     root.pendingKind = kind
-    helper.command = ["python3", "-I", root.helperPath,
-                      "--url", root.collectionUrl,
-                      "--user-entry", root.userEntry,
-                      "--pass-entry", root.passEntry].concat(args)
+    helper.command = baseArgs().concat(args)
     helper.running = true
     watchdog.restart()
     return true
@@ -127,10 +138,14 @@ Panel {
     root.now = new Date()
     if (r.ok) {
       root.errorText = ""
+      root.errorKind = ""
       root.authFailed = false
+      root.doctorReport = null
       if (root.pendingKind === "save") root.mode = "list"
     } else {
       root.authFailed = r.kind === "auth"
+      root.errorKind = r.kind
+      if (Model.needsDoctor(r.kind)) runDoctor()
       if (root.pendingKind === "save" && r.kind === "input") root.formError = r.error
       else root.errorText = r.error || strings.t("error.generic")
       if (root.pendingKind === "save" && r.kind === "conflict") root.mode = "list"
@@ -141,6 +156,68 @@ Panel {
 
   function refresh() {
     run(["list"], "list")
+  }
+
+  function baseArgs() {
+    return ["python3", "-I", root.helperPath,
+            "--url", root.collectionUrl,
+            "--user-entry", root.userEntry,
+            "--pass-entry", root.passEntry]
+  }
+
+  function runDoctor() {
+    if (doctorProc.running) return
+    root.doctorRunning = true
+    doctorProc.command = baseArgs().concat(["doctor", "--json"])
+    doctorProc.running = true
+  }
+
+  // The same check in a floating terminal, where a terminal pinentry can ask
+  // for the GPG passphrase, so it also unlocks pass for the session. A sync
+  // follows when the panel next opens.
+  function openDoctorTerminal() {
+    var cmd = Model.doctorCommand(root.helperPath, root.collectionUrl, root.userEntry, root.passEntry)
+    if (!cmd) { root.errorText = strings.t("setup.badSettings"); return }
+    root.close()
+    root.lastSync = 0
+    Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", cmd])
+  }
+
+  // Writes the collection the check found into this widget's shell.json
+  // entry, the same way the built-in panels persist a setting.
+  function useSuggestedUrl() {
+    if (!root.doctorReport || !root.doctorReport.suggestedUrl) return
+    var entry = { id: root.moduleName }
+    for (var k in root.settings) if (k !== "id") entry[k] = root.settings[k]
+    entry.collectionUrl = root.doctorReport.suggestedUrl
+    root.settings = entry
+    if (root.hostWidget && "settings" in root.hostWidget) root.hostWidget.settings = entry
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, entry)
+    root.doctorReport = null
+    Qt.callLater(root.refresh)
+  }
+
+  function recheck() {
+    root.doctorReport = null
+    refresh()
+  }
+
+  Process {
+    id: doctorProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        root.doctorRunning = false
+        var report = Model.parseDoctor(text)
+        // Everything passing while the sync failed means a passing hiccup
+        // (or GPG unlocked in between): keep the plain error, drop the card.
+        root.doctorReport = report && !report.ok ? report : null
+      }
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("mailbox-tasks doctor:", line) }
+    }
   }
 
   Process {
@@ -361,6 +438,12 @@ Panel {
           else if (t === "n" || t === "N") root.cancelDelete()
           return
         }
+        if (root.setupProblem) {
+          if (t === "u" && root.doctorReport.suggestedUrl) root.useSuggestedUrl()
+          else if (t === "t") root.openDoctorTerminal()
+          else if (t === "r") root.recheck()
+          return
+        }
         if (t === "n" || t === "a") root.startCreate()
         else if (t === "e") root.startEdit(root.currentTask())
         else if (t === "r") root.refresh()
@@ -434,9 +517,107 @@ Panel {
 
         PanelSeparator { width: parent.width }
 
+        // Setup checklist, when the environment is why sync failed.
+        Column {
+          id: setupCard
+          visible: root.setupProblem || (root.doctorRunning && !root.loaded)
+          width: parent.width
+          spacing: Style.space(6)
+
+          PlainText {
+            width: parent.width
+            text: root.doctorRunning ? strings.t("setup.checking") : strings.t("setup.title")
+            font.bold: true
+          }
+
+          Repeater {
+            model: root.doctorReport ? root.doctorReport.checks : []
+
+            Column {
+              id: checkRow
+              required property var modelData
+              readonly property bool failed: modelData.status === "fail"
+              readonly property bool first: root.firstFailure && root.firstFailure.id === modelData.id
+              width: setupCard.width
+              spacing: Style.space(2)
+
+              Row {
+                spacing: Style.space(8)
+                PlainText {
+                  text: checkRow.modelData.status === "ok" ? "󰄬" : checkRow.failed ? "󰅖" : "–"
+                  color: checkRow.modelData.status === "ok" ? Commons.Color.accent
+                    : checkRow.failed ? Commons.Color.urgent : root.dim
+                  width: Style.space(16)
+                }
+                PlainText {
+                  width: setupCard.width - Style.space(24)
+                  text: checkRow.modelData.label
+                  color: checkRow.modelData.status === "skip" ? root.dim : root.fg
+                  font.bold: checkRow.first
+                }
+              }
+              PlainText {
+                visible: checkRow.first && checkRow.modelData.detail !== ""
+                x: Style.space(24)
+                width: setupCard.width - x
+                wrapMode: Text.WordWrap
+                elide: Text.ElideNone
+                color: root.dim
+                font.pixelSize: Style.font.bodySmall
+                text: checkRow.modelData.detail
+              }
+              // The fix is a command to copy into a terminal, so it is
+              // selectable rather than plain text.
+              TextEdit {
+                visible: checkRow.first && checkRow.modelData.fix !== ""
+                x: Style.space(24)
+                width: setupCard.width - x
+                readOnly: true
+                selectByMouse: true
+                textFormat: TextEdit.PlainText
+                wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
+                text: checkRow.modelData.fix
+                color: Commons.Color.warning
+                selectionColor: Style.selectionFill
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+
+          Row {
+            visible: !root.doctorRunning && root.setupProblem
+            spacing: Style.space(6)
+            topPadding: Style.space(4)
+            Button {
+              visible: !!root.doctorReport && root.doctorReport.suggestedUrl !== ""
+              iconText: "󰄬"
+              text: strings.t("setup.useSuggested")
+              tooltipText: "u"
+              bordered: true
+              selected: true
+              onClicked: root.useSuggestedUrl()
+            }
+            Button {
+              iconText: "󰆍"
+              text: strings.t("setup.terminal")
+              tooltipText: strings.t("setup.terminalTip") + " (t)"
+              bordered: true
+              onClicked: root.openDoctorTerminal()
+            }
+            Button {
+              iconText: "󰑐"
+              text: strings.t("setup.recheck")
+              tooltipText: "r"
+              bordered: true
+              onClicked: root.recheck()
+            }
+          }
+        }
+
         // Empty / error states
         PlainText {
-          visible: root.loaded && root.visible_.length === 0
+          visible: root.loaded && root.visible_.length === 0 && !root.setupProblem
           width: parent.width
           horizontalAlignment: Text.AlignHCenter
           topPadding: Style.space(14)
@@ -453,6 +634,8 @@ Panel {
           model: root.visible_
           clip: true
           interactive: contentHeight > height
+          enabled: !root.setupProblem
+          opacity: root.setupProblem ? 0.4 : 1
           boundsBehavior: Flickable.StopAtBounds
           QQC.ScrollBar.vertical: QQC.ScrollBar { policy: listView.interactive ? QQC.ScrollBar.AsNeeded : QQC.ScrollBar.AlwaysOff }
 
@@ -610,7 +793,7 @@ Panel {
         }
 
         PlainText {
-          visible: root.errorText !== ""
+          visible: root.errorText !== "" && !root.setupProblem
           width: parent.width
           wrapMode: Text.WordWrap
           elide: Text.ElideNone
@@ -624,7 +807,7 @@ Panel {
           color: Util.alpha(Commons.Color.popups.text, 0.4)
           font.pixelSize: Style.font.caption
           horizontalAlignment: Text.AlignHCenter
-          text: strings.t("panel.hints")
+          text: root.setupProblem ? strings.t("setup.hints") : strings.t("panel.hints")
         }
       }
 

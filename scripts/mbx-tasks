@@ -13,6 +13,7 @@ Usage:
   mbx-tasks ... update  --href H [--summary S] [--description D] [--due DUE] [--priority N]
   mbx-tasks ... toggle  --href H
   mbx-tasks ... delete  --href H
+  mbx-tasks ... doctor  [--json]      check the environment, print fixes
 
 DUE accepts YYYY-MM-DD, "YYYY-MM-DD HH:MM" (local time), today, tomorrow,
 +N (days from today), or "" to clear.
@@ -22,7 +23,9 @@ import argparse
 import base64
 import datetime as dt
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -344,9 +347,11 @@ REPORT_BODY = b"""<?xml version="1.0" encoding="utf-8"?>
 
 
 def list_tasks(dav):
-    _, _, body = dav.request("REPORT", dav.url, REPORT_BODY, {
+    status, _, body = dav.request("REPORT", dav.url, REPORT_BODY, {
         "Depth": "1", "Content-Type": "application/xml; charset=utf-8",
-    })
+    }, ok=(207, 404, 405))
+    if status != 207:
+        raise Fail("setup", "The Tasks collection was not found at %s" % dav.url)
     try:
         root = ET.fromstring(body)
     except ET.ParseError:
@@ -476,6 +481,252 @@ def delete_task(dav, a):
     dav.request("DELETE", dav.href_url(a.href), None, headers)
 
 
+# ---- doctor ----------------------------------------------------------------
+#
+# Walks what the plugin needs, in dependency order, and says how to fix the
+# first thing that is missing. Checks that depend on a failed one are skipped
+# rather than reported as failures, so the output points at one cause.
+#
+# --json (the panel) never prompts: stdin is closed, so a GPG passphrase
+# prompt in a terminal-only pinentry fails fast. Run from a terminal it lets
+# pinentry ask, which doubles as "unlock GPG for this session".
+
+PROPFIND_COLLECTION = b"""<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/></d:prop>
+</d:propfind>"""
+
+
+def store_dir():
+    return os.environ.get("PASSWORD_STORE_DIR") or os.path.expanduser("~/.password-store")
+
+
+def nearest_gpg_id(store, entry):
+    """pass encrypts an entry for the .gpg-id nearest to it."""
+    parts = entry.strip("/").split("/")[:-1]
+    while True:
+        candidate = os.path.join(store, *parts, ".gpg-id")
+        if os.path.isfile(candidate):
+            with open(candidate, encoding="utf-8", errors="replace") as f:
+                return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+        if not parts:
+            return []
+        parts.pop()
+
+
+def propfind_collections(dav, url, depth):
+    status, _, body = dav.request("PROPFIND", url, PROPFIND_COLLECTION, {
+        "Depth": depth, "Content-Type": "application/xml; charset=utf-8",
+    }, ok=(207, 404, 405))
+    if status != 207:
+        return status, []
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        raise Fail("server", "Could not parse the server's reply")
+    found = []
+    for resp in root.findall("d:response", NS):
+        href = resp.find("d:href", NS)
+        name = resp.find(".//d:displayname", NS)
+        comps = [c.get("name") for c in resp.findall(".//c:comp", NS)]
+        if href is not None:
+            found.append({
+                "href": urllib.parse.unquote(href.text.strip()),
+                "name": (name.text or "").strip()[:80] if name is not None else "",
+                "comps": comps,
+            })
+    return status, found
+
+
+class Doctor:
+    def __init__(self, a, interactive):
+        self.a = a
+        self.interactive = interactive
+        self.checks = []
+        self.suggested_url = ""
+
+    def add(self, cid, label, status, detail="", fix=""):
+        self.checks.append({"id": cid, "label": label, "status": status,
+                            "detail": detail[:300], "fix": fix[:400]})
+        return status == "ok"
+
+    def skip(self, cid, label):
+        self.add(cid, label, "skip", "Skipped until the step above is fixed")
+
+    def pass_entry(self, entry):
+        env = dict(os.environ)
+        kwargs = {"capture_output": True}
+        if self.interactive:
+            # Let a terminal pinentry ask on this tty; stderr stays captured.
+            kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+            try:
+                env["GPG_TTY"] = os.ttyname(0)
+            except OSError:
+                pass
+        else:
+            kwargs["stdin"] = subprocess.DEVNULL
+        try:
+            out = subprocess.run(["pass", "show", entry], text=True, env=env,
+                                 timeout=120 if self.interactive else 20, **kwargs)
+        except subprocess.TimeoutExpired:
+            return None, "timeout"
+        if out.returncode != 0:
+            return None, out.stderr or ""
+        return out.stdout.split("\n", 1)[0].strip(), ""
+
+    def run(self):
+        a = self.a
+        v = sys.version_info
+        self.add("python", "Python %d.%d" % (v.major, v.minor),
+                 "ok" if v >= (3, 9) else "fail",
+                 fix="Python 3.9 or newer is needed: sudo pacman -S python")
+
+        have_pass = shutil.which("pass") is not None
+        have_gpg = shutil.which("gpg") is not None
+        self.add("pass", "pass (password store) installed", "ok" if have_pass else "fail",
+                 fix="Install it: omarchy-pkg-add pass  (or: sudo pacman -S pass)")
+        self.add("gpg", "GnuPG installed", "ok" if have_gpg else "fail",
+                 fix="Install it: omarchy-pkg-add gnupg")
+
+        store = store_dir()
+        store_ok = os.path.isfile(os.path.join(store, ".gpg-id"))
+        if have_pass:
+            self.add("store", "Password store at %s" % store.replace(os.path.expanduser("~"), "~"),
+                     "ok" if store_ok else "fail",
+                     fix="Copy or clone your password store to %s (e.g. git clone <your-store-repo> %s)" % (store, store))
+        else:
+            self.skip("store", "Password store")
+
+        entries_ok = store_ok
+        for cid, entry in (("userEntry", a.user_entry), ("passEntry", a.pass_entry)):
+            label = "pass entry %s" % entry
+            if not store_ok:
+                self.skip(cid, label)
+                continue
+            present = os.path.isfile(os.path.join(store, entry + ".gpg"))
+            what = "your mailbox.org login (email address)" if cid == "userEntry" else "your mailbox.org password (or app password)"
+            entries_ok &= self.add(cid, label, "ok" if present else "fail",
+                                   fix="Add it: pass insert %s   (store %s)" % (entry, what))
+
+        key_ok = False
+        if entries_ok and have_gpg:
+            ids = nearest_gpg_id(store, a.pass_entry)
+            key_ok = any(subprocess.run(["gpg", "--batch", "--list-secret-keys", i],
+                                        capture_output=True).returncode == 0 for i in ids)
+            self.add("key", "GPG secret key for %s" % (", ".join(ids) or "the store"),
+                     "ok" if key_ok else "fail",
+                     fix="Import your private key on this machine: gpg --import private-key.asc, then trust it: gpg --edit-key %s trust" % (ids[0] if ids else "<id>"))
+        else:
+            self.skip("key", "GPG secret key")
+
+        user = password = None
+        if key_ok:
+            user, err1 = self.pass_entry(a.user_entry)
+            password, err2 = (self.pass_entry(a.pass_entry) if user else (None, ""))
+            if user and password:
+                self.add("unlock", "Credentials readable from pass", "ok")
+            else:
+                err = err1 or err2
+                locked = "timeout" in err or "pinentry" in err.lower() or "ioctl" in err or "cancel" in err.lower()
+                self.add("unlock", "Credentials readable from pass", "fail",
+                         detail="GPG is locked" if locked else err.strip().splitlines()[-1] if err.strip() else "",
+                         fix=("Unlock GPG once: run this check in a terminal (it will ask for your passphrase), or run: pass show %s" % a.user_entry)
+                         if locked or not self.interactive else "Check that the entries decrypt: pass show %s" % a.user_entry)
+        else:
+            self.skip("unlock", "Credentials readable from pass")
+
+        if not (user and password):
+            self.skip("login", "Signed in to mailbox.org")
+            self.skip("collection", "Tasks collection")
+            return
+
+        try:
+            dav = Dav(a.url, user, password)
+            status, found = propfind_collections(dav, dav.url, "0")
+        except Fail as f:
+            fix = {
+                "auth": "Check the password in %s. If your account uses two-factor login, CalDAV may need an app password from mailbox.org settings." % a.pass_entry,
+                "network": "Check the network connection, then try again.",
+                "input": "Set an https:// URL: omarchy bar set jeridf.mailbox-tasks collectionUrl https://dav.mailbox.org/caldav/<id>/",
+            }.get(f.kind, "Try again later.")
+            self.add("login", "Signed in to mailbox.org", "fail", detail=str(f), fix=fix)
+            self.skip("collection", "Tasks collection")
+            return
+        self.add("login", "Signed in to mailbox.org", "ok")
+
+        here = found[0] if status == 207 and found else None
+        if here and ("VTODO" in here["comps"] or not here["comps"]):
+            self.add("collection", "Tasks collection “%s”" % (here["name"] or dav.path), "ok")
+            return
+
+        # Wrong or missing collection: look for task lists next to it.
+        suggestions = []
+        homes = []
+        parent = dav.path.rstrip("/").rsplit("/", 1)[0] + "/"
+        for home in (parent, "/caldav/"):
+            if home not in homes and home != dav.path:
+                homes.append(home)
+        for home in homes:
+            try:
+                st, items = propfind_collections(dav, dav.origin + home, "1")
+            except Fail:
+                continue
+            for item in items:
+                if "VTODO" in item["comps"] and item["href"] != home:
+                    suggestions.append(item)
+            if suggestions:
+                break
+        reason = "Not found on the server" if status == 404 or not here else "That collection holds %s, not tasks" % "/".join(here["comps"])
+        if suggestions:
+            best = suggestions[0]
+            self.suggested_url = dav.origin + best["href"]
+            names = ", ".join("%s (%s)" % (s["name"] or "?", s["href"]) for s in suggestions[:4])
+            self.add("collection", "Tasks collection", "fail", detail="%s. Task lists found: %s" % (reason, names),
+                     fix="Use it: omarchy bar set jeridf.mailbox-tasks collectionUrl %s" % self.suggested_url)
+        else:
+            self.add("collection", "Tasks collection", "fail", detail=reason,
+                     fix="Create a task list in the mailbox.org web app (Tasks), then run this check again.")
+
+    def ok(self):
+        return all(c["status"] == "ok" for c in self.checks)
+
+    def report(self):
+        color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        def c(code, s):
+            return "\033[%sm%s\033[0m" % (code, s) if color else s
+        marks = {"ok": c("32", "✓"), "fail": c("31", "✗"), "skip": c("2", "–")}
+        print(c("1", "Mailbox.org Tasks – setup check"))
+        print(c("2", "collection: %s" % self.a.url))
+        print()
+        for chk in self.checks:
+            line = "  %s %s" % (marks.get(chk["status"], "?"), chk["label"])
+            print(c("2", line) if chk["status"] == "skip" else line)
+            if chk["status"] == "fail":
+                if chk["detail"]:
+                    print("      %s" % chk["detail"])
+                if chk["fix"]:
+                    print("      %s %s" % (c("33", "Fix:"), chk["fix"]))
+        print()
+        if self.ok():
+            print(c("32", "All set. Middle-click the bar icon (or press r in the panel) to refresh."))
+        else:
+            print("Fix the first ✗ above, then run this again.")
+
+
+def doctor(a):
+    d = Doctor(a, interactive=not a.json and sys.stdin.isatty())
+    try:
+        d.run()
+    except Exception as e:  # report, never trace back into the UI
+        d.add("internal", "Setup check", "fail", detail="Unexpected error: %s" % type(e).__name__)
+        print(repr(e), file=sys.stderr)
+    if a.json:
+        print(json.dumps({"ok": d.ok(), "checks": d.checks, "suggestedUrl": d.suggested_url}))
+    else:
+        d.report()
+    return 0 if d.ok() else 1
+
+
 # ---- entry -----------------------------------------------------------------
 
 def main(argv):
@@ -496,7 +747,12 @@ def main(argv):
     for name in ("toggle", "delete"):
         p = sub.add_parser(name)
         p.add_argument("--href", required=True)
+    p = sub.add_parser("doctor")
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
+
+    if a.cmd == "doctor":
+        return doctor(a)
 
     try:
         dav = Dav(a.url, pass_show(a.user_entry), pass_show(a.pass_entry))

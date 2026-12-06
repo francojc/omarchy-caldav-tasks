@@ -5,7 +5,7 @@ import vm from "node:vm"
 
 const src = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
 const M = {}
-vm.runInNewContext(src + "\nObject.assign(M, {priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, parseResult, clampIndex})", { M })
+vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, parseResult, clampIndex})", { M })
 
 const now = new Date(2026, 11, 6, 12, 0)
 const t = (o) => M.sanitizeTasks([{ href: "/caldav/MzU/a.ics", summary: "x", ...o }])[0]
@@ -71,5 +71,25 @@ assert.equal(r.tasks.length, 1)
 
 assert.equal(M.clampIndex(5, 3), 2)
 assert.equal(M.clampIndex(0, 0), -1)
+
+// doctor report parsing
+assert.equal(M.parseDoctor("nope"), null)
+const d = M.parseDoctor(JSON.stringify({ ok: false, suggestedUrl: "javascript:alert(1)",
+  checks: [{ id: "pass", label: "<b>x</b>", status: "weird", fix: "y".repeat(900) }] }))
+assert.equal(d.checks[0].status, "fail")
+assert.equal(d.checks[0].label, "<b>x</b>")
+assert.equal(d.checks[0].fix.length, 400)
+assert.equal(d.suggestedUrl, "")
+assert.equal(M.parseDoctor(JSON.stringify({ ok: false, checks: [], suggestedUrl: "https://dav.mailbox.org/caldav/MzU/" })).suggestedUrl, "https://dav.mailbox.org/caldav/MzU/")
+assert.ok(M.needsDoctor("auth") && M.needsDoctor("setup") && M.needsDoctor("network"))
+assert.ok(!M.needsDoctor("conflict") && !M.needsDoctor("input"))
+
+// terminal command: quoted, and refused for unsafe settings
+assert.equal(M.doctorCommand("/home/a b/x", "https://dav.mailbox.org/caldav/MzU/", "MAILBOX/U", "MAILBOX/P"),
+  "python3 -I '/home/a b/x' --url 'https://dav.mailbox.org/caldav/MzU/' --user-entry 'MAILBOX/U' --pass-entry 'MAILBOX/P' doctor")
+assert.equal(M.doctorCommand("/x", "https://e.com/'; rm -rf ~; '", "U", "P"), null)
+assert.equal(M.doctorCommand("/x", "https://e.com/a/", "U$(id)", "P"), null)
+assert.equal(M.doctorCommand("/x", "https://e.com/a/", "../../etc", "P"), null)
+assert.equal(M.doctorCommand("/it's", "https://e.com/a/", "U", "P").startsWith("python3 -I '/it'\\''s'"), true)
 
 console.log("model tests: ok")

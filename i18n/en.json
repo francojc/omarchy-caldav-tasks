@@ -49,5 +49,13 @@
   "prio.medium": "Medium",
   "prio.low": "Low",
   "error.generic": "Something went wrong talking to mailbox.org.",
-  "error.timeout": "mailbox.org took too long to answer."
+  "error.timeout": "mailbox.org took too long to answer.",
+  "setup.title": "Setup needed",
+  "setup.checking": "Checking setup…",
+  "setup.useSuggested": "Use this list",
+  "setup.terminal": "Check in terminal",
+  "setup.terminalTip": "Runs the setup check in a terminal, where GPG can ask for your passphrase",
+  "setup.recheck": "Check again",
+  "setup.badSettings": "A plugin setting has an unexpected shape; check collectionUrl and the pass entry names.",
+  "setup.hints": "u use suggested list · t check in terminal · r check again · Esc close"
 }

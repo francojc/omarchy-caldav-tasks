@@ -161,6 +161,62 @@ function parseResult(text) {
   return out
 }
 
+// Output of `mbx-tasks doctor --json`, typed and bounded for display.
+function parseDoctor(text) {
+  var out = { ok: false, checks: [], suggestedUrl: "" }
+  var data
+  try { data = JSON.parse(String(text || "").trim() || "null") } catch (e) { data = null }
+  if (!data || typeof data !== "object" || !Array.isArray(data.checks)) return null
+  out.ok = data.ok === true
+  var statuses = ["ok", "fail", "skip"]
+  for (var i = 0; i < data.checks.length && i < 20; i++) {
+    var c = data.checks[i]
+    if (!c || typeof c !== "object") continue
+    out.checks.push({
+      id: str(c.id, 40),
+      label: str(c.label, 120),
+      status: statuses.indexOf(c.status) >= 0 ? c.status : "fail",
+      detail: str(c.detail, 300),
+      fix: str(c.fix, 400)
+    })
+  }
+  var url = str(data.suggestedUrl, 300)
+  out.suggestedUrl = safeUrl(url) ? url : ""
+  return out
+}
+
+// Sync failures a setup check can explain. A conflict is one task changing
+// under an edit and a bad form value is the user's to fix; anything else
+// may be the environment.
+function needsDoctor(kind) {
+  return kind !== "conflict" && kind !== "input"
+}
+
+// Settings go into a shell command line for the terminal check, so only
+// shapes that need no quoting beyond single quotes get through.
+function safeUrl(u) {
+  return /^https:\/\/[A-Za-z0-9.-]+(:\d+)?\/[A-Za-z0-9._~%\/-]*$/.test(String(u || ""))
+}
+
+function safeEntry(e) {
+  return /^[A-Za-z0-9._@+\/-]{1,200}$/.test(String(e || "")) && String(e).indexOf("..") < 0
+}
+
+function shellQuote(s) {
+  return "'" + String(s).replace(/'/g, "'\\''") + "'"
+}
+
+// The command the floating terminal runs: the doctor, interactive, so a
+// terminal pinentry can ask for the GPG passphrase. Null if a setting has a
+// shape we won't put on a command line.
+function doctorCommand(helperPath, url, userEntry, passEntry) {
+  if (!safeUrl(url) || !safeEntry(userEntry) || !safeEntry(passEntry)) return null
+  return ["python3", "-I", shellQuote(helperPath),
+          "--url", shellQuote(url),
+          "--user-entry", shellQuote(userEntry),
+          "--pass-entry", shellQuote(passEntry), "doctor"].join(" ")
+}
+
 function clampIndex(i, length) {
   if (length <= 0) return -1
   return Math.max(0, Math.min(length - 1, i))
