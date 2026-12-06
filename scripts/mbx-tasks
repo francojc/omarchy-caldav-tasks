@@ -5,7 +5,11 @@ Stdlib only. Credentials come from `pass` entries (never argv, never disk).
 Every command prints one JSON object on stdout:
 
   {"ok": true, "tasks": [...]}            list / after any mutation
-  {"ok": false, "error": "...", "kind": "auth|network|conflict|input|server"}
+  {"ok": false, "error": "...", "kind": "auth|network|setup|conflict|input|server"}
+  {"ok": bool, "checks": [...], "suggestedUrl": "..."}   doctor --json
+
+Without --json, doctor prints a human checklist and lets a terminal pinentry
+ask for the GPG passphrase. Exit status is 0 only when every check passes.
 
 Usage:
   mbx-tasks [--url URL] [--user-entry E] [--pass-entry E] list

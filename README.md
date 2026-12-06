@@ -34,6 +34,9 @@ Update later with `omarchy plugin update jeridf.mailbox-tasks`.
 - `scripts/mbx-tasks` – stdlib-only Python CalDAV client. Reads the username and password from `pass` (same entries as `~/.config/vdirsyncer/config`), so no secret lives in the plugin or on argv. Every call prints JSON and returns the fresh task list.
 - `Panel.qml` – runs the helper with argv only (never a shell), validates and bounds what comes back (`Model.js`), and renders everything as plain text.
 - Writes use `If-Match` ETags, so an edit never clobbers a change made elsewhere; on conflict the list refreshes and you retry. Edits change only the properties you touched, so other properties and VALARMs survive.
+- Errors carry a kind: `auth`, `network`, `setup` (collection missing), `server`, `conflict`, `input`. Any kind except `conflict` and `input` makes the panel run `mbx-tasks doctor --json` in the background and show its checklist. Run that way, `doctor` never prompts (stdin is closed), so a locked GPG key fails fast instead of hanging the shell.
+- "Check in terminal" runs `doctor` in `omarchy-launch-floating-terminal-with-presentation`. That command line goes through a shell, so the panel builds it only from settings that pass a strict pattern (an `https://` URL, plain `pass` entry names) and single-quotes every argument; anything else is refused with a message.
+- "Use this list" writes the suggested `collectionUrl` into this widget's `shell.json` entry, the same way built-in panels save a setting.
 
 ## Use
 
@@ -52,6 +55,11 @@ Update later with `omarchy plugin update jeridf.mailbox-tasks`.
 | Form: `Tab` | Next field |
 | Form: `Enter` (title/due), `Ctrl+Enter` (notes) | Save |
 | Form: `Esc` | Cancel |
+| Setup checklist: `u` | Use the suggested task list |
+| Setup checklist: `t` | Run the check in a terminal (unlocks GPG) |
+| Setup checklist: `r` | Check again |
+
+Bar icon: 󰝖 normal (red when something is overdue), 󰧠 can't reach the server yet, 󱦃 can't read the credentials from `pass`.
 
 Due accepts `2026-12-31`, `2026-12-31 14:00` (local), `today`/`hoy`, `tomorrow`/`mañana`, `+3`; empty clears it.
 
@@ -78,6 +86,12 @@ Network: HTTPS to the configured collection only, 20 s timeout, 8 MiB response c
 - Recurring tasks (RRULE) are toggled as a single item; no next-occurrence rollover.
 - Subtasks, categories, and start dates are kept but not shown or edited.
 - If GPG is locked, the bar shows a key icon; press `t` in the panel (or run `doctor` in a terminal), then refresh.
+
+## Development
+
+The shell reloads the plugin when a file changes, but new IPC functions and some `Panel.qml` changes only load after `omarchy restart shell`. `omarchy agent look plugin ~/.config/omarchy/plugins/jeridf.mailbox-tasks` renders the bar widget and lists QML errors without touching the running bar.
+
+See `CHANGELOG.md` for versions.
 
 ## Tests
 

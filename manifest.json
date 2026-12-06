@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jeridf.mailbox-tasks",
   "name": "Mailbox.org Tasks",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "jeridf",
   "license": "MIT",
   "description": "Your Mailbox.org (CalDAV) tasks in the bar: see what's due, add, edit, complete and delete without leaving the desktop.",
