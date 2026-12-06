@@ -93,6 +93,14 @@ The shell reloads the plugin when a file changes, but new IPC functions and some
 
 See `CHANGELOG.md` for versions.
 
+### Releasing
+
+Versions follow semver; each release is an annotated tag `vX.Y.Z` on `main`.
+
+1. Add a `## X.Y.Z – YYYY-MM-DD` section to `CHANGELOG.md` (leave it uncommitted or commit it, either works).
+2. `scripts/release X.Y.Z` – bumps `manifest.json`, runs the offline tests, commits `chore(release): X.Y.Z`, and tags `vX.Y.Z` with the changelog section as the tag message.
+3. `scripts/release X.Y.Z --push` does the same, then pushes `main` and the tag and creates the GitHub release.
+
 ## Tests
 
 ```

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Cut a release: scripts/release X.Y.Z [--push]
+#
+# Expects a "## X.Y.Z – YYYY-MM-DD" section in CHANGELOG.md (write it first).
+# Bumps manifest.json, runs the offline tests, commits, and creates an
+# annotated tag vX.Y.Z whose message is that changelog section.
+# --push also pushes main + the tag and creates a GitHub release.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+die() { echo "release: $*" >&2; exit 1; }
+
+version=${1:-}
+push=false
+[[ ${2:-} == --push ]] && push=true
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: scripts/release X.Y.Z [--push]"
+tag="v$version"
+
+[[ $(git branch --show-current) == main ]] || die "not on main"
+[[ -z $(git status --porcelain -- . ':!CHANGELOG.md') ]] || die "uncommitted changes besides CHANGELOG.md"
+git rev-parse -q --verify "refs/tags/$tag" >/dev/null && die "$tag already exists"
+
+notes=$(awk -v v="$version" '
+  $0 ~ "^## " v "( |$)" { on = 1; next }
+  on && /^## / { exit }
+  on { print }
+' CHANGELOG.md | sed -e '/./,$!d' | sed -e ':a' -e '/^\n*$/{$d;N;ba' -e '}')
+[[ -n $notes ]] || die "no '## $version' section in CHANGELOG.md"
+
+current=$(jq -r .version manifest.json)
+if [[ $current != "$version" ]]; then
+  tmp=$(mktemp)
+  jq --arg v "$version" '.version = $v' manifest.json >"$tmp" && mv "$tmp" manifest.json
+  echo "manifest.json: $current -> $version"
+fi
+
+node tests/model.test.mjs
+
+if [[ -n $(git status --porcelain -- manifest.json CHANGELOG.md) ]]; then
+  git add manifest.json CHANGELOG.md
+  git commit -m "chore(release): $version"
+fi
+
+git tag -a --cleanup=whitespace "$tag" -m "$tag" -m "$notes"
+echo "tagged $tag at $(git rev-parse --short HEAD)"
+
+if $push; then
+  git push origin main "$tag"
+  gh release create "$tag" --title "$tag" --notes "$notes" --verify-tag
+else
+  echo "push with: git push origin main $tag"
+fi
