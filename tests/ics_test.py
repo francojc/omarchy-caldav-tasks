@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Offline tests for the iCalendar helpers in scripts/mbx-tasks.
+
+python3 -I tests/ics_test.py
+
+No network, no `pass`: fetch/put are replaced with in-memory fakes.
+"""
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import time
+import types
+import unittest
+
+# Pin the local zone before loading: the helper converts to local time.
+os.environ["TZ"] = "Europe/Berlin"
+time.tzset()
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+_loader = importlib.machinery.SourceFileLoader("mbx_tasks", str(ROOT / "scripts" / "mbx-tasks"))
+_spec = importlib.util.spec_from_loader("mbx_tasks", _loader)
+m = importlib.util.module_from_spec(_spec)
+_loader.exec_module(m)
+
+HREF = "/caldav/MzU/abc.ics"
+
+SAMPLE = "\r\n".join([
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//test//EN",
+    "BEGIN:VTODO",
+    "UID:abc",
+    "DTSTAMP:20261201T100000Z",
+    "SUMMARY:Grade essays\\, part 1",
+    "DESCRIPTION:Line one\\nLine two",
+    "DTSTART;VALUE=DATE:20261210",
+    "DUE;VALUE=DATE:20261215",
+    "PRIORITY:5",
+    "STATUS:NEEDS-ACTION",
+    "X-MOZ-GENERATION:3",
+    "CATEGORIES:work,teaching",
+    "BEGIN:VALARM",
+    "ACTION:DISPLAY",
+    "DESCRIPTION:Alarm text",
+    "TRIGGER:-PT15M",
+    "END:VALARM",
+    "END:VTODO",
+    "END:VCALENDAR",
+]) + "\r\n"
+
+
+def lines_of(ics):
+    return m.unfold(ics)
+
+
+def vtodo_props(ics):
+    """Top-level VTODO lines (outside nested components)."""
+    out, inside, depth = [], False, 0
+    for line in m.unfold(ics):
+        if line == "BEGIN:VTODO":
+            inside = True
+            continue
+        if not inside:
+            continue
+        if line.startswith("BEGIN:"):
+            depth += 1
+        elif line.startswith("END:"):
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and line:
+            out.append(line)
+    return out
+
+
+def names(props):
+    return [m.split_prop(p)[0] for p in props]
+
+
+class Fold(unittest.TestCase):
+    def test_short_line_untouched(self):
+        line = "SUMMARY:" + "a" * 67  # 75 octets
+        self.assertEqual(m.fold(line), line)
+
+    def test_long_ascii_folds_within_limit(self):
+        line = "DESCRIPTION:" + "x" * 300
+        folded = m.fold(line)
+        parts = folded.split("\r\n")
+        self.assertGreater(len(parts), 1)
+        for p in parts:
+            self.assertLessEqual(len(p.encode("utf-8")), 75)
+        self.assertTrue(all(p.startswith(" ") for p in parts[1:]))
+        self.assertEqual(m.unfold(folded), [line])
+
+    def test_multibyte_never_split(self):
+        line = "SUMMARY:" + "ñandú café " * 20
+        folded = m.fold(line)
+        for p in folded.split("\r\n"):
+            p.encode("utf-8")  # each chunk is valid UTF-8 on its own
+            self.assertLessEqual(len(p.encode("utf-8")), 75)
+        self.assertEqual(m.unfold(folded), [line])
+
+    def test_unfold_line_endings(self):
+        for sep in ("\r\n", "\n", "\r"):
+            text = sep.join(["A:1", "B:long", " er", "\tst", "C:3"])
+            self.assertEqual(m.unfold(text), ["A:1", "B:longerst", "C:3"])
+
+
+class Escape(unittest.TestCase):
+    def test_round_trip(self):
+        for s in ["plain", "a,b;c", "back\\slash", "two\nlines", "crlf\r\nline", "\\n literal", ""]:
+            expected = s.replace("\r\n", "\n")
+            self.assertEqual(m.unescape(m.escape(s)), expected, s)
+
+    def test_escape_output(self):
+        self.assertEqual(m.escape("a,b;c\\d\ne"), "a\\,b\\;c\\\\d\\ne")
+
+    def test_literal_backslash_n_not_newline(self):
+        self.assertEqual(m.unescape(m.escape("C:\\new")), "C:\\new")
+
+    def test_unescape_capital_n(self):
+        self.assertEqual(m.unescape("a\\Nb"), "a\nb")
+
+
+class SplitProp(unittest.TestCase):
+    def test_simple(self):
+        self.assertEqual(m.split_prop("summary:Hi: there"), ("SUMMARY", "", "Hi: there"))
+
+    def test_params(self):
+        self.assertEqual(m.split_prop("DUE;TZID=Europe/Berlin:20261231T090000"),
+                         ("DUE", "TZID=Europe/Berlin", "20261231T090000"))
+
+    def test_quoted_colon_in_param(self):
+        self.assertEqual(m.split_prop('ATTENDEE;CN="Doe: J";ROLE=X:mailto:j@x'),
+                         ("ATTENDEE", 'CN="Doe: J";ROLE=X', "mailto:j@x"))
+
+    def test_no_value(self):
+        self.assertEqual(m.split_prop("garbage"), ("GARBAGE", "", ""))
+
+    def test_param_lookup(self):
+        self.assertEqual(m.param('value=DATE;TZID="Europe/Berlin"', "TZID"), "Europe/Berlin")
+        self.assertEqual(m.param("VALUE=DATE", "VALUE"), "DATE")
+        self.assertEqual(m.param("", "TZID"), "")
+
+
+class IcalDate(unittest.TestCase):
+    def test_all_day(self):
+        d, t, ms, all_day = m.parse_ical_date("VALUE=DATE", "20261231")
+        self.assertEqual((d, t, all_day), ("2026-12-31", "", True))
+        self.assertEqual(ms, int(dt.datetime(2026, 12, 31).timestamp() * 1000))
+
+    def test_bare_date_without_value_param(self):
+        self.assertEqual(m.parse_ical_date("", "20261231")[3], True)
+
+    def test_utc(self):
+        d, t, ms, all_day = m.parse_ical_date("", "20261231T080000Z")
+        self.assertEqual((d, t, all_day), ("2026-12-31", "09:00", False))  # Berlin = UTC+1 in winter
+        self.assertEqual(ms, int(dt.datetime(2026, 12, 31, 8, tzinfo=dt.timezone.utc).timestamp() * 1000))
+
+    def test_tzid(self):
+        d, t, _, _ = m.parse_ical_date("TZID=America/New_York", "20261231T090000")
+        self.assertEqual((d, t), ("2026-12-31", "15:00"))
+
+    def test_tzid_crosses_midnight(self):
+        d, t, _, _ = m.parse_ical_date("TZID=America/Los_Angeles", "20261231T200000")
+        self.assertEqual((d, t), ("2027-01-01", "05:00"))
+
+    def test_unknown_tzid_falls_back_to_local(self):
+        d, t, _, _ = m.parse_ical_date("TZID=Not/AZone", "20261231T090000")
+        self.assertEqual((d, t), ("2026-12-31", "09:00"))
+
+    def test_floating(self):
+        self.assertEqual(m.parse_ical_date("", "20261231T090000")[:2], ("2026-12-31", "09:00"))
+
+    def test_malformed(self):
+        for v in ("2026-12-31", "nope", "20261331", "20261231T250000Z"):
+            self.assertIsNone(m.parse_ical_date("", v), v)
+
+
+class DueInput(unittest.TestCase):
+    def day(self, n):
+        return (dt.date.today() + dt.timedelta(days=n)).strftime("%Y%m%d")
+
+    def test_empty_clears(self):
+        for v in ("", "   ", None):
+            self.assertIsNone(m.parse_due_input(v))
+
+    def test_words(self):
+        for word, n in [("today", 0), ("HOY", 0), ("tomorrow", 1), ("Mañana", 1), ("manana", 1), (" today ", 0)]:
+            self.assertEqual(m.parse_due_input(word), ("DUE;VALUE=DATE", self.day(n)), word)
+
+    def test_plus_days(self):
+        self.assertEqual(m.parse_due_input("+3"), ("DUE;VALUE=DATE", self.day(3)))
+        self.assertEqual(m.parse_due_input("+10d"), ("DUE;VALUE=DATE", self.day(10)))
+        self.assertEqual(m.parse_due_input("+0"), ("DUE;VALUE=DATE", self.day(0)))
+
+    def test_date(self):
+        self.assertEqual(m.parse_due_input("2026-1-5"), ("DUE;VALUE=DATE", "20260105"))
+
+    def test_datetime_is_utc(self):
+        self.assertEqual(m.parse_due_input("2026-12-31 14:00"), ("DUE", "20261231T130000Z"))
+        self.assertEqual(m.parse_due_input("2026-07-01T14:00"), ("DUE", "20260701T120000Z"))  # summer time
+
+    def test_impossible_dates(self):
+        for v in ("2026-02-30", "2026-13-01", "2026-12-31 25:00", "2026-12-31 10:61"):
+            with self.assertRaises(m.Fail) as cm:
+                m.parse_due_input(v)
+            self.assertEqual(cm.exception.kind, "input", v)
+
+    def test_junk(self):
+        for v in ("next week", "+1000", "-1", "31/12/2026", "+3w"):
+            with self.assertRaises(m.Fail) as cm:
+                m.parse_due_input(v)
+            self.assertEqual(cm.exception.kind, "input", v)
+
+
+class TaskFromIcs(unittest.TestCase):
+    def test_sample(self):
+        t = m.task_from_ics(HREF, '"e1"', SAMPLE)
+        self.assertEqual(t["summary"], "Grade essays, part 1")
+        self.assertEqual(t["description"], "Line one\nLine two")  # not the VALARM's
+        self.assertEqual(t["uid"], "abc")
+        self.assertEqual(t["priority"], 5)
+        self.assertEqual(t["status"], "NEEDS-ACTION")
+        self.assertFalse(t["done"])
+        self.assertEqual((t["dueDate"], t["dueAllDay"]), ("2026-12-15", True))
+        self.assertFalse(t["hasRecurrence"])
+
+    def test_no_vtodo(self):
+        self.assertIsNone(m.task_from_ics(HREF, "", "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"))
+
+    def test_status_and_priority_normalised(self):
+        def ics(extra):
+            return "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:x\r\n" + extra + "END:VTODO\r\nEND:VCALENDAR\r\n"
+        self.assertEqual(m.task_from_ics(HREF, "", ics("STATUS:weird\r\n"))["status"], "NEEDS-ACTION")
+        self.assertTrue(m.task_from_ics(HREF, "", ics("STATUS:cancelled\r\n"))["done"])
+        self.assertEqual(m.task_from_ics(HREF, "", ics("PRIORITY:high\r\n"))["priority"], 0)
+        self.assertEqual(m.task_from_ics(HREF, "", ics("PRIORITY:42\r\n"))["priority"], 9)
+        self.assertTrue(m.task_from_ics(HREF, "", ics("RRULE:FREQ=WEEKLY\r\n"))["hasRecurrence"])
+
+    def test_first_property_wins(self):
+        ics = "BEGIN:VTODO\r\nUID:x\r\nSUMMARY:first\r\nSUMMARY:second\r\nEND:VTODO\r\n"
+        self.assertEqual(m.task_from_ics(HREF, "", ics)["summary"], "first")
+
+    def test_length_caps(self):
+        ics = "BEGIN:VTODO\r\nUID:x\r\n" + m.fold("SUMMARY:" + "s" * 900) + "\r\n" + \
+              m.fold("DESCRIPTION:" + "d" * 9000) + "\r\nEND:VTODO\r\n"
+        t = m.task_from_ics(HREF, "", ics)
+        self.assertEqual(len(t["summary"]), m.MAX_SUMMARY)
+        self.assertEqual(len(t["description"]), m.MAX_DESCRIPTION)
+
+
+class EditVtodo(unittest.TestCase):
+    def test_replace_keeps_everything_else(self):
+        out = m.edit_vtodo(SAMPLE, {"SUMMARY": "SUMMARY:New"})
+        before, after = vtodo_props(SAMPLE), vtodo_props(out)
+        self.assertEqual(names(before), names(after))  # same order, nothing lost
+        self.assertIn("SUMMARY:New", after)
+        self.assertIn("X-MOZ-GENERATION:3", after)
+        self.assertIn("CATEGORIES:work,teaching", after)
+        for line in ("BEGIN:VALARM", "TRIGGER:-PT15M", "DESCRIPTION:Alarm text", "END:VALARM"):
+            self.assertIn(line, lines_of(out))
+        self.assertTrue(lines_of(out)[0] == "BEGIN:VCALENDAR")
+
+    def test_insert_before_end_vtodo(self):
+        out = m.edit_vtodo(SAMPLE, {"COMPLETED": "COMPLETED:20261206T120000Z"})
+        ls = lines_of(out)
+        i = ls.index("COMPLETED:20261206T120000Z")
+        self.assertEqual(ls[i + 1], "END:VTODO")
+        self.assertLess(ls.index("END:VALARM"), i)  # not inside the alarm
+
+    def test_remove(self):
+        out = m.edit_vtodo(SAMPLE, {}, remove=["description", "DUE"])
+        props = names(vtodo_props(out))
+        self.assertNotIn("DESCRIPTION", props)
+        self.assertNotIn("DUE", props)
+        self.assertIn("DESCRIPTION:Alarm text", lines_of(out))  # VALARM untouched
+
+    def test_change_to_none_removes(self):
+        out = m.edit_vtodo(SAMPLE, {"PRIORITY": None})
+        self.assertNotIn("PRIORITY", names(vtodo_props(out)))
+
+    def test_duplicates_collapse_to_one(self):
+        ics = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:x\r\nSUMMARY:a\r\nSUMMARY:b\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        out = m.edit_vtodo(ics, {"SUMMARY": "SUMMARY:c"})
+        self.assertEqual([p for p in vtodo_props(out) if p.startswith("SUMMARY")], ["SUMMARY:c"])
+
+    def test_output_folded_crlf(self):
+        long = "DESCRIPTION:" + m.escape("ñ" * 200)
+        out = m.edit_vtodo(SAMPLE, {"DESCRIPTION": long})
+        self.assertTrue(out.endswith("\r\n"))
+        self.assertNotIn("\n", out.replace("\r\n", ""))
+        for raw in out.split("\r\n"):
+            self.assertLessEqual(len(raw.encode("utf-8")), 75)
+        self.assertIn(long, lines_of(out))
+
+    def test_folded_input_survives(self):
+        folded = SAMPLE.replace("X-MOZ-GENERATION:3", "X-LONG:" + "y" * 70 + "\r\n " + "z" * 10)
+        out = m.edit_vtodo(folded, {"SUMMARY": "SUMMARY:New"})
+        self.assertIn("X-LONG:" + "y" * 70 + "z" * 10, lines_of(out))
+
+    def test_lf_input(self):
+        out = m.edit_vtodo(SAMPLE.replace("\r\n", "\n"), {"SUMMARY": "SUMMARY:New"})
+        self.assertIn("SUMMARY:New", vtodo_props(out))
+        self.assertIn("TRIGGER:-PT15M", lines_of(out))
+
+
+class FakeServer:
+    """Stands in for fetch/put so update/toggle logic runs offline."""
+
+    def __init__(self, ics):
+        self.ics, self.puts = ics, []
+
+    def __enter__(self):
+        self._orig = m.fetch, m.put
+        m.fetch = lambda dav, href: (self.ics, '"e1"')
+        m.put = lambda dav, href, ics, etag=None, create=False: self.puts.append((href, ics, etag, create))
+        return self
+
+    def __exit__(self, *exc):
+        m.fetch, m.put = self._orig
+
+
+def args(**kw):
+    base = dict(href=HREF, summary=None, description=None, due=None, priority=None)
+    base.update(kw)
+    return types.SimpleNamespace(**base)
+
+
+class ConditionalWrites(unittest.TestCase):
+    class Dav:
+        path = "/caldav/MzU/"
+
+        def __init__(self):
+            self.calls = []
+
+        def href_url(self, href):
+            return "https://dav.example" + href
+
+        def request(self, method, url, body=None, headers=None):
+            self.calls.append((method, url, headers or {}))
+
+    def test_quoted(self):
+        self.assertEqual(m.quoted("abc"), '"abc"')
+        self.assertEqual(m.quoted('"abc"'), '"abc"')
+        self.assertEqual(m.quoted('W/"abc"'), 'W/"abc"')
+        self.assertEqual(m.quoted("  "), "")
+
+    def test_put_update_uses_if_match(self):
+        dav = self.Dav()
+        m.put(dav, HREF, "X", etag="e1")
+        h = dav.calls[0][2]
+        self.assertEqual(h.get("If-Match"), '"e1"')
+        self.assertNotIn("If-None-Match", h)
+
+    def test_put_create_uses_if_none_match(self):
+        dav = self.Dav()
+        m.put(dav, HREF, "X", create=True)
+        h = dav.calls[0][2]
+        self.assertEqual(h.get("If-None-Match"), "*")
+        self.assertNotIn("If-Match", h)
+
+    def test_href_must_be_inside_collection(self):
+        dav = m.Dav("https://dav.example/caldav/MzU", "u", "p")
+        self.assertEqual(dav.href_url(HREF), "https://dav.example" + HREF)
+        for bad in ("/caldav/other/a.ics", "/caldav/MzU/../x.ics", "/caldav/MzU/a/b.ics", "/caldav/MzU/a.txt", None):
+            with self.assertRaises(m.Fail):
+                dav.href_url(bad)
+
+    def test_non_https_rejected(self):
+        with self.assertRaises(m.Fail):
+            m.Dav("http://dav.example/caldav/MzU/", "u", "p")
+
+
+class Operations(unittest.TestCase):
+    def test_update_sends_etag_and_keeps_alarm(self):
+        with FakeServer(SAMPLE) as s:
+            m.update_task(None, args(summary="Renamed, again"))
+        href, ics, etag, create = s.puts[0]
+        self.assertEqual((href, etag, create), (HREF, '"e1"', False))
+        self.assertIn("SUMMARY:Renamed\\, again", vtodo_props(ics))
+        self.assertIn("TRIGGER:-PT15M", lines_of(ics))
+        self.assertIn("CATEGORIES:work,teaching", vtodo_props(ics))
+
+    def test_update_clears_fields(self):
+        with FakeServer(SAMPLE) as s:
+            m.update_task(None, args(description="", due="", priority=""))
+        props = names(vtodo_props(s.puts[0][1]))
+        for n in ("DESCRIPTION", "DUE", "PRIORITY"):
+            self.assertNotIn(n, props)
+
+    def test_update_due_before_start_drops_start(self):
+        with FakeServer(SAMPLE) as s:  # DTSTART 2026-12-10
+            m.update_task(None, args(due="2026-12-08"))
+        props = vtodo_props(s.puts[0][1])
+        self.assertIn("DUE;VALUE=DATE:20261208", props)
+        self.assertNotIn("DTSTART", names(props))
+
+    def test_update_due_after_start_keeps_start(self):
+        with FakeServer(SAMPLE) as s:
+            m.update_task(None, args(due="2026-12-20 09:30"))
+        props = vtodo_props(s.puts[0][1])
+        self.assertIn("DUE:20261220T083000Z", props)
+        self.assertIn("DTSTART;VALUE=DATE:20261210", props)
+
+    def test_update_rejects_empty_title(self):
+        with FakeServer(SAMPLE) as s, self.assertRaises(m.Fail):
+            m.update_task(None, args(summary="   "))
+        self.assertEqual(s.puts, [])
+
+    def test_toggle_round_trip(self):
+        with FakeServer(SAMPLE) as s:
+            m.toggle_task(None, args())
+            done = s.puts[-1][1]
+            self.assertTrue(m.task_from_ics(HREF, "", done)["done"])
+            self.assertIn("PERCENT-COMPLETE:100", vtodo_props(done))
+            self.assertIn("COMPLETED", names(vtodo_props(done)))
+            s.ics = done
+            m.toggle_task(None, args())
+            undone = s.puts[-1][1]
+        self.assertFalse(m.task_from_ics(HREF, "", undone)["done"])
+        self.assertNotIn("COMPLETED", names(vtodo_props(undone)))
+        self.assertIn("TRIGGER:-PT15M", lines_of(undone))
+
+    def test_create(self):
+        dav = types.SimpleNamespace(path="/caldav/MzU/")
+        with FakeServer("") as s:
+            m.create_task(dav, args(summary="Café; notes", description="a\nb", due="tomorrow", priority="1"))
+        href, ics, etag, create = s.puts[0]
+        self.assertTrue(create)
+        self.assertRegex(href, r"^/caldav/MzU/[0-9a-f-]{36}\.ics$")
+        t = m.task_from_ics(href, "", ics)
+        self.assertEqual((t["summary"], t["description"], t["priority"]), ("Café; notes", "a\nb", 1))
+        self.assertTrue(t["dueAllDay"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
