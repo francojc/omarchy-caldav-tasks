@@ -69,6 +69,44 @@ IPC: `omarchy-shell jeridf.mailbox-tasks {toggle|open|close|refresh|add}`. A hot
 bindd = SUPER SHIFT, T, Tasks, exec, omarchy-shell jeridf.mailbox-tasks toggle
 ```
 
+## Mirador tile
+
+`scripts/mirador-panel` shows the same list as a tile in [mirador](https://github.com/jchultarsky/mirador), using its [external panel protocol v1](https://github.com/jchultarsky/mirador/blob/main/docs/plugin-protocol.md). It runs `mbx-tasks` for every call, so credentials, ETags, and limits are the same as the bar panel's.
+
+In `~/.config/mirador/config.toml` (the path must be absolute; mirador does not expand `~` in a plugin command):
+
+```toml
+[[plugins]]
+id = "mailbox"
+command = ["python3", "-I", "/home/jeridf/.config/omarchy/plugins/jeridf.mailbox-tasks/scripts/mirador-panel"]
+
+[plugins.config]          # all optional
+refresh_minutes = 15      # 0 = only at start and on r
+show_completed = false
+watch = true              # overdue / arriving-from-elsewhere events go to the Watch Log
+# url, user_entry, pass_entry: same defaults as the bar widget
+```
+
+Then put `{ widget = "mailbox", width = 34 }` in `[layout]` (e.g. in place of `todo`).
+
+| Key | Action |
+| --- | --- |
+| `j`/`k`, arrows, `g`/`G`, PgUp/PgDn | Move |
+| `Space`, right-click, click the box | Toggle done |
+| `Enter`, `e` | Edit |
+| `n`, `a` | New task |
+| `x`, `Delete` | Delete (`y`/`n`) |
+| `d` | Show/hide completed |
+| `r` | Refresh |
+| `D` | Setup check in a floating terminal (unlocks GPG) |
+| Form: `Tab`/`Shift+Tab` | Next/previous field |
+| Form: `Enter` | Save |
+| Form: `Esc` | Cancel |
+| Form: `Alt+Enter` | New line in notes |
+| Form priority: `←`/`→`/`Space` | Change |
+
+While the form is open the tile captures input, so typing `q` or `t` goes into the title instead of quitting or opening the theme picker. The helper runs with `--pinentry-mode=error`, so a locked GPG key shows a message in the tile instead of a passphrase prompt drawing over the dashboard.
+
 ## Settings (shell.json entry)
 
 | Key | Default | Notes |
@@ -106,6 +144,7 @@ Versions follow semver; each release is an annotated tag `vX.Y.Z` on `main`.
 ```
 node tests/model.test.mjs      # offline: Model.js, plus due-input parity with the helper
 python3 -I tests/ics_test.py   # offline: iCalendar helpers, edits, conditional writes
+python3 -I tests/mirador_panel_test.py  # offline: mirador protocol, with a fake helper
 bash tests/doctor.sh           # setup check: happy path + faked failures, read-only
 bash tests/live-crud.sh        # creates + deletes a "ZZ plugin test" task on the server
 ```

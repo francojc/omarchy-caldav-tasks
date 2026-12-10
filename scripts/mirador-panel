@@ -1,0 +1,944 @@
+#!/usr/bin/env python3
+"""Mirador external panel for Mailbox.org tasks (protocol v1).
+
+Stdlib only. Speaks Mirador's JSON-lines panel protocol on stdin/stdout and
+does every CalDAV call through the `mbx-tasks` helper beside it, so this file
+holds no credentials and no network code.
+
+  [[plugins]]
+  id = "mailbox"
+  command = ["python3", "-I", "/path/to/scripts/mirador-panel"]
+
+  [plugins.config]          # all optional
+  url = "https://dav.mailbox.org/caldav/MzU/"
+  user_entry = "MAILBOX/MAILBOX_USER"
+  pass_entry = "MAILBOX/MAILBOX_CALDAV_PASSWORD"
+  refresh_minutes = 15      # 0 = only on start and `r`
+  show_completed = false
+  watch = true              # tasks turning overdue / arriving from elsewhere
+
+The helper runs in its own session with GPG's pinentry disabled, so a locked
+key fails fast with an `auth` error instead of a passphrase prompt drawing
+over the dashboard. Press `D` to unlock in a floating terminal.
+
+Spec: https://github.com/jchultarsky/mirador/blob/main/docs/plugin-protocol.md
+"""
+
+import datetime as dt
+import json
+import os
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+PROTOCOL = 1
+TITLE = "Mailbox Tasks"
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Tests point this at a fake; normal use takes the helper beside this file.
+HELPER = os.environ.get("MIRADOR_MBX_HELPER") or os.path.join(HERE, "mbx-tasks")
+HELPER_TIMEOUT = 60
+# The host wants a frame within 3 x refresh_ms of a key it hands us; 200 ms
+# gives 600 ms of slack while keeping ticks rare.
+REFRESH_MS = 200
+MAX_TASKS = 1000
+
+PRIORITIES = ["none", "low", "medium", "high"]
+PRIORITY_VALUE = {"none": 0, "low": 9, "medium": 5, "high": 1}
+SAFE_URL = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._~%/-]*$")
+SAFE_ENTRY = re.compile(r"^[A-Za-z0-9._@+/-]{1,200}$")
+HREF = re.compile(r"^/[A-Za-z0-9._@%+/-]+\.ics$")
+
+ERROR_TEXT = {
+    "auth": "Can't read the login from pass (GPG locked?). D unlocks in a terminal.",
+    "network": "Can't reach mailbox.org. r retries.",
+    "setup": "Task list not found. D runs the setup check.",
+    "server": "mailbox.org returned an error. r retries.",
+}
+
+
+# ---- text helpers ----------------------------------------------------------
+
+def clean(s, limit=8000, keep_newlines=False):
+    """Drop every control character (the host refuses them), tabs to spaces."""
+    s = str(s if s is not None else "")[:limit].replace("\t", " ")
+    if keep_newlines:
+        s = s.replace("\r\n", "\n").replace("\r", "\n")
+    out = []
+    for ch in s:
+        if ch == "\n" and keep_newlines:
+            out.append(ch)
+        elif unicodedata.category(ch) == "Cc":
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def cw(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def width(s):
+    return sum(cw(c) for c in s)
+
+
+def fit(s, w, ellipsis=True):
+    """Cut s to at most w cells."""
+    if w <= 0:
+        return ""
+    if width(s) <= w:
+        return s
+    out, used = [], 0
+    limit = w - 1 if ellipsis else w
+    for ch in s:
+        c = cw(ch)
+        if used + c > limit:
+            break
+        out.append(ch)
+        used += c
+    return "".join(out) + ("…" if ellipsis else "")
+
+
+def pad(s, w):
+    s = fit(s, w)
+    return s + " " * (w - width(s))
+
+
+def span(text, fg=None, **style):
+    d = {"text": text}
+    if fg:
+        d["fg"] = fg
+    for k, v in style.items():
+        if v:
+            d[k] = True
+    return d
+
+
+# ---- tasks -----------------------------------------------------------------
+
+def sanitize(raw):
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for t in raw[:MAX_TASKS]:
+        if not isinstance(t, dict):
+            continue
+        href = str(t.get("href", ""))[:400]
+        if not HREF.match(href):
+            continue
+        due = str(t.get("dueDate", ""))
+        tm = str(t.get("dueTime", ""))
+        try:
+            prio = max(0, min(9, int(t.get("priority") or 0)))
+        except (TypeError, ValueError):
+            prio = 0
+        try:
+            epoch = float(t.get("dueEpoch") or 0)
+        except (TypeError, ValueError):
+            epoch = 0
+        out.append({
+            "href": href,
+            "summary": clean(t.get("summary"), 500).strip() or "(untitled)",
+            "description": clean(t.get("description"), 8000, keep_newlines=True),
+            "done": t.get("done") is True,
+            "priority": prio,
+            "dueDate": due if re.fullmatch(r"\d{4}-\d{2}-\d{2}", due) else "",
+            "dueTime": tm if re.fullmatch(r"\d{2}:\d{2}", tm) else "",
+            "dueEpoch": epoch,
+            "dueAllDay": t.get("dueAllDay") is True,
+            "hasRecurrence": t.get("hasRecurrence") is True,
+        })
+    return out
+
+
+def priority_level(p):
+    if p <= 0:
+        return "none"
+    if p <= 4:
+        return "high"
+    return "medium" if p == 5 else "low"
+
+
+def due_state(t, now):
+    if not t["dueDate"]:
+        return "none"
+    today = now.strftime("%Y-%m-%d")
+    if t["dueDate"] < today:
+        return "overdue"
+    if t["dueDate"] == today:
+        if t["dueTime"] and not t["dueAllDay"] and 0 < t["dueEpoch"] < now.timestamp() * 1000:
+            return "overdue"
+        return "today"
+    soon = (now + dt.timedelta(days=3)).strftime("%Y-%m-%d")
+    return "soon" if t["dueDate"] <= soon else "later"
+
+
+def sort_tasks(tasks):
+    """Same order as Model.js: open by due (undated last), priority, title;
+    then done, most recently due first."""
+    def prio_rank(p):
+        return p if p > 0 else 10
+    open_ = sorted((t for t in tasks if not t["done"]), key=lambda t: (
+        (t["dueDate"] + (t["dueTime"] or "99:99")) if t["dueDate"] else "9999",
+        prio_rank(t["priority"]), t["summary"].lower()))
+    done = sorted((t for t in tasks if t["done"]), key=lambda t: t["summary"].lower())
+    done.sort(key=lambda t: t["dueDate"], reverse=True)
+    return open_ + done
+
+
+def due_label(t, now):
+    if not t["dueDate"]:
+        return ""
+    d = dt.date.fromisoformat(t["dueDate"])
+    days = (d - now.date()).days
+    if days == 0:
+        label = "today"
+    elif days == 1:
+        label = "tomorrow"
+    elif days == -1:
+        label = "yesterday"
+    elif days < 0 and not t["done"]:
+        label = "%dd late" % -days
+    elif 0 < days < 7:
+        label = d.strftime("%a")
+    elif d.year == now.year:
+        label = d.strftime("%d %b")
+    else:
+        label = d.strftime("%d %b %Y")
+    if t["dueTime"] and not t["dueAllDay"]:
+        label += " " + t["dueTime"]
+    return label
+
+
+def due_input(t):
+    if not t or not t["dueDate"]:
+        return ""
+    return t["dueDate"] + (" " + t["dueTime"] if t["dueTime"] and not t["dueAllDay"] else "")
+
+
+def due_input_valid(text):
+    t = text.strip().lower()
+    if t in ("", "today", "tomorrow", "hoy", "mañana", "manana"):
+        return True
+    if re.fullmatch(r"\+\d{1,3}d?", t):
+        return True
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ t](\d{1,2}):(\d{2}))?", t)
+    if not m:
+        return False
+    try:
+        dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return False
+    return m.group(4) is None or (int(m.group(4)) <= 23 and int(m.group(5)) <= 59)
+
+
+# ---- a one-line text field ---------------------------------------------------
+
+class Field:
+    def __init__(self, text="", multiline=False):
+        self.multiline = multiline
+        self.text = text
+        self.pos = len(text)
+
+    def insert(self, s):
+        s = clean(s, 8000, keep_newlines=self.multiline)
+        if not self.multiline:
+            s = s.replace("\n", " ")
+        self.text = self.text[:self.pos] + s + self.text[self.pos:]
+        self.pos += len(s)
+
+    def key(self, k, code, text, mods):
+        ctrl, alt = "Ctrl" in mods, "Alt" in mods
+        if code == "char" and text and not ctrl and not alt:
+            self.insert(text)
+        elif k == "Backspace" and self.pos > 0:
+            self.text = self.text[:self.pos - 1] + self.text[self.pos:]
+            self.pos -= 1
+        elif k == "Delete":
+            self.text = self.text[:self.pos] + self.text[self.pos + 1:]
+        elif k == "Left":
+            self.pos = max(0, self.pos - 1)
+        elif k == "Right":
+            self.pos = min(len(self.text), self.pos + 1)
+        elif k in ("Home", "Ctrl+a"):
+            self.pos = 0
+        elif k in ("End", "Ctrl+e"):
+            self.pos = len(self.text)
+        elif k == "Ctrl+u":
+            self.text, self.pos = self.text[self.pos:], 0
+        elif k == "Ctrl+k":
+            self.text = self.text[:self.pos]
+        elif k == "Ctrl+w":
+            head = self.text[:self.pos].rstrip()
+            cut = head.rfind(" ") + 1
+            self.text, self.pos = self.text[:cut] + self.text[self.pos:], cut
+        elif self.multiline and k == "Alt+Enter":
+            self.insert("\n")
+        else:
+            return False
+        return True
+
+    def view(self, w):
+        """(visible text, cursor column) scrolled so the cursor shows."""
+        shown = self.text.replace("\n", "⏎")
+        start = 0
+        while width(shown[start:self.pos]) > w - 1 and start < self.pos:
+            start += 1
+        vis = fit(shown[start:], w, ellipsis=False)
+        return vis, width(shown[start:self.pos])
+
+
+# ---- the panel ---------------------------------------------------------------
+
+class Panel:
+    def __init__(self, out):
+        self.out = out
+        self.lock = threading.RLock()
+        self.revision = 0
+        self.cols, self.rows = 60, 20
+        self.focused = False
+        self.config = {}
+        self.tasks = []
+        self.synced = False
+        self.busy = 0
+        self.error = ""
+        self.error_kind = ""
+        self.notice = ""
+        self.show_done = False
+        self.sel = 0
+        self.top = 0
+        self.mode = "list"  # list | form | confirm
+        self.form = None
+        self.pending_toggle = set()
+        self.jobs = queue.Queue()
+        self.proc = None
+        self.last_minute = ""
+        self.overdue_seen = None
+        self.own_create = False
+        self.list_top_row = 0
+        self.alive = True
+
+    # ---- config ------------------------------------------------------------
+
+    def configure(self, cfg):
+        cfg = cfg if isinstance(cfg, dict) else {}
+        c = {
+            "url": "https://dav.mailbox.org/caldav/MzU/",
+            "user_entry": "MAILBOX/MAILBOX_USER",
+            "pass_entry": "MAILBOX/MAILBOX_CALDAV_PASSWORD",
+            "refresh_minutes": 15,
+            "show_completed": False,
+            "watch": True,
+        }
+        problems = []
+        if isinstance(cfg.get("url"), str):
+            if SAFE_URL.match(cfg["url"]):
+                c["url"] = cfg["url"]
+            else:
+                problems.append("url")
+        for k in ("user_entry", "pass_entry"):
+            if isinstance(cfg.get(k), str):
+                if SAFE_ENTRY.match(cfg[k]) and ".." not in cfg[k]:
+                    c[k] = cfg[k]
+                else:
+                    problems.append(k)
+        r = cfg.get("refresh_minutes")
+        if isinstance(r, (int, float)) and not isinstance(r, bool):
+            c["refresh_minutes"] = max(0, min(1440, r))
+        for k in ("show_completed", "watch"):
+            if isinstance(cfg.get(k), bool):
+                c[k] = cfg[k]
+        self.config = c
+        self.show_done = c["show_completed"]
+        if problems:
+            self.notice = "Ignored unsafe config: " + ", ".join(problems)
+
+    # ---- protocol output -----------------------------------------------------
+
+    def send(self, msg):
+        line = json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n"
+        with self.lock:
+            try:
+                self.out.write(line)
+                self.out.flush()
+            except (BrokenPipeError, ValueError, OSError):
+                self.alive = False
+
+    def watch(self, text):
+        if self.config.get("watch"):
+            self.send({"type": "watch", "text": fit(clean(text).strip(), 300)})
+
+    # ---- helper calls (worker thread) ----------------------------------------
+
+    def helper_argv(self, args):
+        c = self.config
+        return [sys.executable, "-I", HELPER, "--url", c["url"],
+                "--user-entry", c["user_entry"], "--pass-entry", c["pass_entry"]] + args
+
+    def run_helper(self, args):
+        env = dict(os.environ)
+        env.pop("GPG_TTY", None)
+        # Never let a pinentry prompt draw over the dashboard: fail instead.
+        env["PASSWORD_STORE_GPG_OPTS"] = (env.get("PASSWORD_STORE_GPG_OPTS", "") + " --pinentry-mode=error").strip()
+        try:
+            self.proc = subprocess.Popen(
+                self.helper_argv(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
+            out, _ = self.proc.communicate(timeout=HELPER_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            return {"ok": False, "kind": "network", "error": "Timed out"}
+        except OSError as e:
+            return {"ok": False, "kind": "server", "error": "Can't run helper: %s" % e.strerror}
+        finally:
+            self.proc = None
+        try:
+            data = json.loads(out.strip() or "null")
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            return {"ok": False, "kind": "server", "error": "The task helper returned nothing readable"}
+        return data
+
+    def worker(self):
+        next_sync = time.monotonic()  # sync at start
+        while self.alive:
+            timeout = max(0.0, next_sync - time.monotonic()) if next_sync else None
+            try:
+                job = self.jobs.get(timeout=timeout)
+            except queue.Empty:
+                job = ("list", [], None)
+            if job is None:
+                return
+            kind, args, ctx = job
+            with self.lock:
+                self.busy += 1
+            self.emit()
+            data = self.run_helper([kind] + args)
+            self.finish(kind, ctx, data)
+            mins = self.config.get("refresh_minutes", 15)
+            next_sync = time.monotonic() + mins * 60 if mins else None
+
+    def submit(self, kind, args=(), ctx=None):
+        # A refresh already waiting covers another refresh.
+        if kind == "list" and any(j and j[0] == "list" for j in list(self.jobs.queue)):
+            return
+        self.jobs.put((kind, list(args), ctx))
+
+    def finish(self, kind, ctx, data):
+        with self.lock:
+            self.busy -= 1
+            ok = data.get("ok") is True
+            err_kind = str(data.get("kind", ""))[:20]
+            err = clean(data.get("error", ""), 300).strip()
+            if isinstance(data.get("tasks"), list):
+                self.absorb(sanitize(data["tasks"]), own=(kind == "create" and ok))
+            if kind == "toggle" and ctx:
+                self.pending_toggle.discard(ctx)
+            if ok:
+                self.error = self.error_kind = ""
+                if kind in ("create", "update") and self.mode == "form":
+                    self.mode, self.form = "list", None
+                if kind == "create":
+                    self.notice = "Added."
+                elif kind == "delete":
+                    self.notice = "Deleted."
+            elif err_kind == "input" and self.mode == "form":
+                self.form["error"] = err or "Check the fields"
+                self.form["saving"] = False
+            elif err_kind == "conflict":
+                self.notice = err or "Changed elsewhere; refreshed. Try again."
+                if self.mode == "form":
+                    self.form["saving"] = False
+            else:
+                self.error_kind = err_kind or "server"
+                self.error = ERROR_TEXT.get(self.error_kind, err or "Something went wrong")
+                if self.mode == "form":
+                    self.form["saving"] = False
+                    self.form["error"] = self.error
+        self.emit()
+
+    def absorb(self, tasks, own=False):
+        """Take a fresh list; report tasks that arrived from elsewhere."""
+        known = {t["href"] for t in self.tasks}
+        fresh = [t for t in tasks if t["href"] not in known and not t["done"]]
+        cur = self.current()
+        self.tasks = tasks
+        if self.synced and fresh and not own:
+            if len(fresh) <= 2:
+                for t in fresh:
+                    self.watch("New task from elsewhere: " + t["summary"])
+            else:
+                self.watch("%d new tasks arrived from elsewhere" % len(fresh))
+        self.synced = True
+        # Keep the selection on the same task when it is still there.
+        vis = self.visible()
+        if cur:
+            for i, t in enumerate(vis):
+                if t["href"] == cur["href"]:
+                    self.sel = i
+                    break
+        self.sel = max(0, min(self.sel, len(vis) - 1))
+        self.check_overdue()
+
+    def check_overdue(self):
+        now = dt.datetime.now().astimezone()
+        overdue = {t["href"] for t in self.tasks if not t["done"] and due_state(t, now) == "overdue"}
+        if self.overdue_seen is not None:
+            newly = [t for t in self.tasks if t["href"] in overdue - self.overdue_seen]
+            if 0 < len(newly) <= 2:
+                for t in newly:
+                    self.watch("Now overdue: " + t["summary"])
+            elif newly:
+                self.watch("%d tasks are now overdue" % len(newly))
+        self.overdue_seen = overdue
+
+    # ---- state helpers ---------------------------------------------------------
+
+    def visible(self):
+        s = sort_tasks(self.tasks)
+        return s if self.show_done else [t for t in s if not t["done"]]
+
+    def current(self):
+        vis = self.visible()
+        return vis[self.sel] if 0 <= self.sel < len(vis) else None
+
+    def open_form(self, task):
+        self.form = {
+            "href": task["href"] if task else "",
+            "fields": [Field(task["summary"] if task else ""),
+                       Field(due_input(task)),
+                       None,
+                       Field(task["description"] if task else "", multiline=True)],
+            "priority": priority_level(task["priority"]) if task else "none",
+            "focus": 0, "error": "", "saving": False,
+        }
+        self.mode = "form"
+
+    def save_form(self):
+        f = self.form
+        title = f["fields"][0].text.strip()
+        due = f["fields"][1].text.strip()
+        if not title:
+            f["error"] = "A task needs a title"
+            return
+        if not due_input_valid(due):
+            f["error"] = "Due: 2026-12-31, 2026-12-31 14:00, today, tomorrow, +3"
+            f["focus"] = 1
+            return
+        args = ["--summary", title, "--description", f["fields"][3].text,
+                "--due", due, "--priority", str(PRIORITY_VALUE[f["priority"]])]
+        f["error"], f["saving"] = "", True
+        if f["href"]:
+            self.submit("update", ["--href", f["href"]] + args)
+        else:
+            self.submit("create", args)
+
+    def launch_doctor(self):
+        c = self.config
+        term = shutil.which("omarchy-launch-floating-terminal-with-presentation")
+        if not term:
+            self.notice = "Run in a terminal: %s doctor" % shlex.quote(HELPER)
+            return
+        cmd = " ".join(shlex.quote(a) for a in [
+            "python3", "-I", HELPER, "--url", c["url"], "--user-entry", c["user_entry"],
+            "--pass-entry", c["pass_entry"], "doctor"])
+        try:
+            subprocess.Popen([term, cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            self.notice = "Setup check opened in a terminal; r when done."
+        except OSError:
+            self.notice = "Couldn't open a terminal"
+
+    # ---- input -------------------------------------------------------------------
+
+    def on_key(self, msg):
+        k = str(msg.get("key", ""))
+        code = str(msg.get("code", ""))
+        text = msg.get("text") if isinstance(msg.get("text"), str) else None
+        mods = msg.get("modifiers") if isinstance(msg.get("modifiers"), list) else []
+        with self.lock:
+            if self.mode == "form":
+                self.form_key(k, code, text, mods)
+            elif self.mode == "confirm":
+                self.confirm_key(k)
+            else:
+                self.list_key(k)
+        self.emit()  # every key gets a frame: that is the host's acknowledgement
+
+    def list_key(self, k):
+        vis = self.visible()
+        n = len(vis)
+        page = max(1, self.list_rows() - 1)
+        self.notice = ""
+        if k in ("j", "Down"):
+            self.sel = min(n - 1, self.sel + 1)
+        elif k in ("k", "Up"):
+            self.sel = max(0, self.sel - 1)
+        elif k in ("g", "Home"):
+            self.sel = 0
+        elif k in ("G", "Shift+G", "End"):
+            self.sel = n - 1
+        elif k == "PageDown":
+            self.sel = min(n - 1, self.sel + page)
+        elif k == "PageUp":
+            self.sel = max(0, self.sel - page)
+        elif k == "Space":
+            self.toggle()
+        elif k in ("Enter", "e") and self.current():
+            self.open_form(self.current())
+        elif k in ("n", "a"):
+            self.open_form(None)
+        elif k in ("x", "Delete") and self.current():
+            self.mode = "confirm"
+        elif k == "d":
+            self.show_done = not self.show_done
+            self.sel = 0
+        elif k == "r":
+            self.submit("list")
+        elif k in ("D", "Shift+D"):
+            self.launch_doctor()
+        self.sel = max(0, min(self.sel, len(self.visible()) - 1))
+
+    def toggle(self):
+        t = self.current()
+        if t and t["href"] not in self.pending_toggle:
+            self.pending_toggle.add(t["href"])
+            self.submit("toggle", ["--href", t["href"]], ctx=t["href"])
+
+    def confirm_key(self, k):
+        if k in ("y", "Enter"):
+            t = self.current()
+            if t:
+                self.submit("delete", ["--href", t["href"]])
+            self.mode = "list"
+        elif k in ("n", "Esc"):
+            self.mode = "list"
+
+    def form_key(self, k, code, text, mods):
+        f = self.form
+        if f["saving"]:
+            return
+        if k == "Esc":
+            self.mode, self.form = "list", None
+            return
+        if k in ("Tab", "Down"):
+            f["focus"] = (f["focus"] + 1) % 4
+            return
+        if k in ("BackTab", "Shift+BackTab", "Up"):
+            f["focus"] = (f["focus"] - 1) % 4
+            return
+        if k in ("Enter", "Ctrl+s"):
+            self.save_form()
+            return
+        if f["focus"] == 2:
+            i = PRIORITIES.index(f["priority"])
+            if k in ("Right", "Space", "l"):
+                f["priority"] = PRIORITIES[(i + 1) % 4]
+            elif k in ("Left", "h"):
+                f["priority"] = PRIORITIES[(i - 1) % 4]
+            elif k in ("n", "0"):
+                f["priority"] = "none"
+            elif k in ("1",):
+                f["priority"] = "high"
+            elif k in ("5", "m"):
+                f["priority"] = "medium"
+            elif k in ("9",):
+                f["priority"] = "low"
+            return
+        if f["fields"][f["focus"]].key(k, code, text, mods):
+            f["error"] = ""
+
+    def on_paste(self, text):
+        with self.lock:
+            if self.mode == "form" and not self.form["saving"] and self.form["focus"] != 2:
+                self.form["fields"][self.form["focus"]].insert(str(text)[:8000])
+        self.emit()
+
+    def on_mouse(self, msg):
+        kind = msg.get("kind")
+        row = msg.get("row") if isinstance(msg.get("row"), int) else -1
+        col = msg.get("column") if isinstance(msg.get("column"), int) else -1
+        with self.lock:
+            if self.mode != "list":
+                return
+            n = len(self.visible())
+            if kind == "scroll_down":
+                self.sel = min(n - 1, self.sel + 1)
+            elif kind == "scroll_up":
+                self.sel = max(0, self.sel - 1)
+            elif kind == "down":
+                i = self.top + row - self.list_top_row
+                if row >= self.list_top_row and 0 <= i < n and i - self.top < self.list_rows():
+                    self.sel = i
+                    if msg.get("button") == "right" or col < 4:
+                        self.toggle()
+                    elif msg.get("button") == "middle":
+                        self.submit("list")
+        self.emit()
+
+    def on_tick(self):
+        minute = time.strftime("%Y-%m-%d %H:%M")
+        if minute != self.last_minute:
+            with self.lock:
+                self.check_overdue()
+            self.emit()
+
+    # ---- rendering -------------------------------------------------------------
+
+    def list_rows(self):
+        reserved = 1 + (1 if self.rows >= 8 else 0)  # summary + notes footer
+        return max(1, self.rows - reserved - (1 if self.banner() else 0))
+
+    def banner(self):
+        if self.error:
+            return (self.error, "theme:error")
+        if self.notice:
+            return (self.notice, "theme:warning")
+        return None
+
+    def emit(self):
+        with self.lock:
+            self.last_minute = time.strftime("%Y-%m-%d %H:%M")
+            frame = self.render()
+            self.revision += 1
+            frame["revision"] = self.revision
+        self.send(frame)
+
+    def render(self):
+        now = dt.datetime.now().astimezone()
+        w = max(10, self.cols)
+        lines, cursor = [], None
+        open_ = [t for t in self.tasks if not t["done"]]
+        states = [due_state(t, now) for t in open_]
+        if self.busy or not (self.synced or self.error):
+            counter = "syncing…"
+        elif not self.synced:
+            counter = "offline"
+        else:
+            counter = "%d open" % len(open_)
+
+        if self.mode == "form":
+            lines, cursor = self.render_form(w)
+            bindings = [{"key": "Enter", "action": "save", "primary": True},
+                        {"key": "Esc", "action": "cancel", "primary": True},
+                        {"key": "Tab", "action": "next field", "primary": True},
+                        {"key": "Alt+Enter", "action": "new line in notes"}]
+            policy = {"capture": True, "keys": [], "paste": True, "mouse": False}
+        else:
+            # summary line
+            od, td = states.count("overdue"), states.count("today")
+            summary = []
+            if od:
+                summary.append(span("%d overdue" % od, "theme:error", bold=True))
+                summary.append(span("   "))
+            if td:
+                summary.append(span("%d due today" % td, "theme:accent"))
+                summary.append(span("   "))
+            if self.show_done:
+                summary.append(span("showing done", "theme:muted"))
+            if not summary:
+                summary.append(span("nothing due" if self.synced else "loading…", "theme:muted"))
+            lines.append({"spans": summary})
+            b = self.banner()
+            if b:
+                lines.append({"spans": [span(fit(b[0], w), b[1])]})
+            self.list_top_row = len(lines)
+            lines += self.render_list(w, now)
+            if self.mode == "confirm" and self.current():
+                lines = lines[: self.rows - 1]
+                lines.append({"spans": [
+                    span(fit("Delete “%s”? " % self.current()["summary"], w - 10), "theme:error", bold=True),
+                    span("y", "theme:key", bold=True), span("/"), span("n", "theme:key", bold=True)]})
+            elif self.rows >= 8:
+                t = self.current()
+                note = ""
+                if t and t["description"]:
+                    note = t["description"].strip().split("\n", 1)[0]
+                lines = lines[: self.rows - 1]
+                while len(lines) < self.rows - 1:
+                    lines.append({})
+                lines.append({"spans": [span(fit(note, w), "theme:muted", italic=True)]} if note else {})
+            if self.mode == "confirm":
+                bindings = [{"key": "y", "action": "delete", "primary": True},
+                            {"key": "n", "action": "keep", "primary": True}]
+                policy = {"capture": True, "keys": [], "paste": False, "mouse": False}
+            else:
+                bindings = [
+                    {"key": "Space", "action": "done", "primary": True},
+                    {"key": "n", "action": "new", "primary": True},
+                    {"key": "e", "action": "edit", "primary": True},
+                    {"key": "x", "action": "delete"},
+                    {"key": "d", "action": "show done"},
+                    {"key": "r", "action": "refresh"},
+                    {"key": "D", "action": "setup check"},
+                    {"key": "j/k", "action": "move"},
+                ]
+                policy = {"capture": False, "paste": False, "mouse": True, "keys": [
+                    "j", "k", "Up", "Down", "g", "G", "Shift+G", "Home", "End", "PageUp",
+                    "PageDown", "Space", "Enter", "e", "n", "a", "x", "Delete", "d", "r",
+                    "D", "Shift+D"]}
+
+        frame = {"type": "frame", "title": TITLE, "counter": counter,
+                 "lines": lines[: self.rows], "bindings": bindings, "input": policy}
+        if cursor:
+            frame["cursor"] = {"column": cursor[0], "row": cursor[1], "visible": True}
+        return frame
+
+    def render_list(self, w, now):
+        vis = self.visible()
+        rows = self.list_rows()
+        if not vis:
+            msg = ("No open tasks. n adds one." if self.synced else
+                   ("" if self.error else "Fetching from mailbox.org…"))
+            return [{"spans": [span(fit(msg, w), "theme:muted")]}] if msg else []
+        self.sel = max(0, min(self.sel, len(vis) - 1))
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + rows:
+            self.top = self.sel - rows + 1
+        self.top = max(0, min(self.top, max(0, len(vis) - rows)))
+        out = []
+        for i in range(self.top, min(len(vis), self.top + rows)):
+            t = vis[i]
+            selected = i == self.sel
+            state = "done" if t["done"] else due_state(t, now)
+            box = "[~]" if t["href"] in self.pending_toggle else ("[x]" if t["done"] else "[ ]")
+            level = priority_level(t["priority"])
+            bars = {"high": "▮▮▮", "medium": "▮▮ ", "low": "▮  ", "none": "   "}[level]
+            bar_fg = {"high": "theme:error", "medium": "theme:warning"}.get(level, "theme:muted")
+            due = due_label(t, now)
+            due_fg = {"overdue": "theme:error", "today": "theme:accent",
+                      "soon": "theme:warning"}.get(state, "theme:muted")
+            rec = " ↻" if t["hasRecurrence"] else ""
+            title_w = max(4, w - 2 - 4 - 4 - (width(due) + 1 if due else 0))
+            title = pad(t["summary"] + rec, title_w)
+            text_fg = "theme:muted" if t["done"] else "theme:text"
+            spans = [
+                span("▸ " if selected else "  ", "theme:accent", bold=selected),
+                span(box + " ", "theme:success" if t["done"] else "theme:muted"),
+                span(bars + " ", "theme:muted" if t["done"] else bar_fg),
+                span(title, text_fg, bold=selected, reversed=selected and self.focused),
+            ]
+            if due:
+                spans.append(span(" " + due, "theme:muted" if t["done"] else due_fg,
+                                  bold=(state == "overdue")))
+            out.append({"spans": spans})
+        return out
+
+    def render_form(self, w):
+        f = self.form
+        lw = 10
+        fw = max(4, w - lw)
+        lines = [{"spans": [span("Edit task" if f["href"] else "New task", "theme:title", bold=True),
+                            span("   saving…" if f["saving"] else "", "theme:muted")]}]
+        cursor = None
+        labels = ["Title", "Due", "Priority", "Notes"]
+        for i, label in enumerate(labels):
+            focused = f["focus"] == i
+            lab = span(pad(label, lw), "theme:accent" if focused else "theme:label", bold=focused)
+            if i == 2:
+                val = "◂ %s ▸" % f["priority"] if focused else f["priority"]
+                fg = {"high": "theme:error", "medium": "theme:warning"}.get(f["priority"], "theme:text")
+                lines.append({"spans": [lab, span(val, fg)]})
+                continue
+            fld = f["fields"][i]
+            vis, cx = fld.view(fw)
+            if not vis and not focused:
+                vis = {"Due": "none", "Notes": "—"}.get(label, "")
+                lines.append({"spans": [lab, span(vis, "theme:muted")]})
+            else:
+                bad = i == 1 and not due_input_valid(fld.text)
+                lines.append({"spans": [lab, span(vis, "theme:error" if bad else "theme:text",
+                                                  underlined=focused)]})
+            if focused:
+                cursor = (lw + cx, len(lines) - 1)
+        lines.append({})
+        if f["error"]:
+            lines.append({"spans": [span(fit(f["error"], w), "theme:error")]})
+        elif f["focus"] == 1:
+            lines.append({"spans": [span(fit("today · tomorrow · +3 · 2026-12-31 · 2026-12-31 14:00 · empty clears", w), "theme:muted")]})
+        elif f["focus"] == 2:
+            lines.append({"spans": [span(fit("←/→ or Space to change", w), "theme:muted")]})
+        elif f["focus"] == 3:
+            lines.append({"spans": [span(fit("Alt+Enter for a new line", w), "theme:muted")]})
+        if cursor and cursor[1] >= self.rows:
+            cursor = None
+        return lines, cursor
+
+
+# ---- main loop ---------------------------------------------------------------
+
+def main():
+    if os.environ.get("MIRADOR_PLUGIN_PROTOCOL", str(PROTOCOL)) != str(PROTOCOL):
+        print("mirador-panel speaks protocol %d only" % PROTOCOL, file=sys.stderr)
+        return 1
+    # The protocol is UTF-8 whatever the locale says.
+    sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    stdin = sys.stdin
+    panel = Panel(sys.stdout)
+
+    first = stdin.readline()
+    try:
+        hello = json.loads(first)
+    except ValueError:
+        return 1
+    if not isinstance(hello, dict) or hello.get("type") != "hello" or hello.get("protocol") != PROTOCOL:
+        return 1
+    panel.configure(hello.get("config"))
+    panel.send({"type": "ready", "protocol": PROTOCOL, "title": TITLE, "refresh_ms": REFRESH_MS})
+    panel.emit()
+    threading.Thread(target=panel.worker, daemon=True).start()
+
+    for line in stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        t = msg.get("type")
+        if t == "shutdown":
+            break
+        if t == "resize":
+            with panel.lock:
+                panel.cols = max(1, int(msg.get("columns") or 1))
+                panel.rows = max(1, int(msg.get("rows") or 1))
+            panel.emit()
+        elif t == "focus":
+            with panel.lock:
+                panel.focused = msg.get("focused") is True
+            panel.emit()
+        elif t == "key":
+            panel.on_key(msg)
+        elif t == "paste":
+            panel.on_paste(msg.get("text", ""))
+        elif t == "mouse":
+            panel.on_mouse(msg)
+        elif t == "tick":
+            panel.on_tick()
+        if not panel.alive:
+            break
+
+    panel.alive = False
+    proc = panel.proc
+    if proc:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    sys.stdout.flush()
+    os._exit(0)  # don't wait on a helper call still in flight
+
+
+if __name__ == "__main__":
+    sys.exit(main())

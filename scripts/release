@@ -39,6 +39,7 @@ fi
 # releases that touch the helper's CalDAV or setup code.
 node tests/model.test.mjs
 python3 -I tests/ics_test.py
+python3 -I tests/mirador_panel_test.py
 
 if [[ -n $(git status --porcelain -- manifest.json CHANGELOG.md) ]]; then
   git add manifest.json CHANGELOG.md
