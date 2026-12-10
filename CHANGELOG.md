@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0 – 2026-12-10
+
+### Added
+
+- `scripts/mirador-panel`: the same tasks as a tile in the [mirador](https://github.com/jchultarsky/mirador) terminal dashboard (external panel protocol v1). Lists, adds, edits, completes, and deletes through `mbx-tasks`; never prompts for a GPG passphrase (`D` opens the setup check in a terminal instead); reports tasks turning overdue or arriving from elsewhere to mirador's Watch Log.
+- `tests/mirador_panel_test.py` and `tests/fake-mbx-tasks`: offline protocol tests that drive the panel as mirador would and check every frame against the host's rules.
+
+### Changed
+
+- `scripts/release` also runs `tests/mirador_panel_test.py`.
+
 ## 1.1.1 – 2026-12-06
 
 ### Added
