@@ -436,5 +436,225 @@ class Operations(unittest.TestCase):
         self.assertTrue(t["dueAllDay"])
 
 
+
+def vtodo(uid, summary="T", extra=(), done=False):
+    return "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//test//EN", "BEGIN:VTODO",
+                         "UID:" + uid, "SUMMARY:" + summary,
+                         "STATUS:" + ("COMPLETED" if done else "NEEDS-ACTION")] + list(extra) +
+                        ["END:VTODO", "END:VCALENDAR"]) + "\r\n"
+
+
+class RelatedTo(unittest.TestCase):
+    def parent_of(self, *extra):
+        return m.task_from_ics(HREF, "", vtodo("c", extra=extra))["parentUid"]
+
+    def test_bare_value_is_parent(self):  # what Tasks.org writes
+        self.assertEqual(self.parent_of("RELATED-TO:p1"), "p1")
+
+    def test_reltype_parent(self):
+        self.assertEqual(self.parent_of("RELATED-TO;RELTYPE=PARENT:p1"), "p1")
+        self.assertEqual(self.parent_of("RELATED-TO;RELTYPE=parent:p1"), "p1")
+
+    def test_sibling_and_child_are_not_parent(self):
+        self.assertEqual(self.parent_of("RELATED-TO;RELTYPE=SIBLING:s1"), "")
+        self.assertEqual(self.parent_of("RELATED-TO;RELTYPE=CHILD:k1"), "")
+
+    def test_several_lines_first_parent_wins(self):
+        self.assertEqual(self.parent_of("RELATED-TO;RELTYPE=SIBLING:s1", "RELATED-TO:p1",
+                                        "RELATED-TO;RELTYPE=PARENT:p2"), "p1")
+
+    def test_none(self):
+        t = m.task_from_ics(HREF, "", vtodo("c"))
+        self.assertEqual(t["parentUid"], "")
+        self.assertEqual(t["_childUids"], [])
+
+    def test_nested_component_ignored(self):
+        ics = vtodo("c", extra=["BEGIN:VALARM", "RELATED-TO:nope", "END:VALARM"])
+        self.assertEqual(m.task_from_ics(HREF, "", ics)["parentUid"], "")
+
+    def test_capped(self):
+        self.assertEqual(len(self.parent_of("RELATED-TO:" + "x" * 500)), 200)
+
+    def test_child_link_applied_to_child(self):
+        a = m.task_from_ics("/l/a.ics", "", vtodo("a", extra=["RELATED-TO;RELTYPE=CHILD:b"]))
+        b = m.task_from_ics("/l/b.ics", "", vtodo("b"))
+        c = m.task_from_ics("/l/c.ics", "", vtodo("c", extra=["RELATED-TO:x"]))
+        a["_childUids"].append("c")  # c already has its own parent: kept
+        out = m.link_children([a, b, c])
+        self.assertEqual([t["parentUid"] for t in out], ["", "a", "x"])
+        self.assertTrue(all("_childUids" not in t for t in out))
+
+    def test_edit_keeps_link(self):
+        ics = vtodo("c", extra=["RELATED-TO:p1", "X-APPLE-SORT-ORDER:5"])
+        out = m.edit_vtodo(ics, {"SUMMARY": "SUMMARY:New", "STATUS": "STATUS:COMPLETED"}, ["DESCRIPTION"])
+        self.assertIn("RELATED-TO:p1", vtodo_props(out))
+        self.assertEqual(m.task_from_ics(HREF, "", out)["parentUid"], "p1")
+
+
+class Store:
+    """In-memory collection: fetch/put/list_tasks and DELETE all hit one dict.
+
+    conflict_on: hrefs whose DELETE answers like a 412.
+    """
+
+    path = "/l/"
+
+    def __init__(self, items, conflict_on=()):
+        self.items = dict(items)  # href -> ics
+        self.deleted, self.puts = [], []
+        self.conflict_on = set(conflict_on)
+
+    def href_url(self, href):
+        return href
+
+    def request(self, method, url, body=None, headers=None, ok=()):
+        assert method == "DELETE", method
+        if url in self.conflict_on:
+            raise m.Fail("conflict", "Task changed on the server; refreshed, try again")
+        del self.items[url]
+        self.deleted.append(url)
+        return 204, {}, b""
+
+    def __enter__(self):
+        self._orig = m.fetch, m.put
+        m.fetch = lambda dav, href: (self.items[href], '"e"')
+
+        def put(dav, href, ics, etag=None, create=False):
+            if create:
+                assert href not in self.items
+            self.items[href] = ics
+            self.puts.append(href)
+        m.put = put
+        return self
+
+    def __exit__(self, *exc):
+        m.fetch, m.put = self._orig
+
+    def tasks(self):
+        return {t["uid"]: t for t in m.link_children(
+            [m.task_from_ics(h, "", ics) for h, ics in self.items.items()])}
+
+
+# list_tasks talks HTTP; route it through the store instead.
+_orig_list = m.list_tasks
+
+
+def store_list(dav):
+    return m.link_children([m.task_from_ics(h, "", ics) for h, ics in dav.items.items()])
+
+
+def tree():
+    """p ─┬ c1 ─ g1
+          └ c2 (done)
+       x (unrelated)"""
+    return {
+        "/l/p.ics": vtodo("p", "Parent"),
+        "/l/c1.ics": vtodo("c1", "Child 1", ["RELATED-TO:p"]),
+        "/l/g1.ics": vtodo("g1", "Grandchild", ["RELATED-TO;RELTYPE=PARENT:c1"]),
+        "/l/c2.ics": vtodo("c2", "Child 2", ["RELATED-TO:p"], done=True),
+        "/l/x.ics": vtodo("x", "Other"),
+    }
+
+
+class Subtasks(unittest.TestCase):
+    def setUp(self):
+        m.list_tasks = store_list
+
+    def tearDown(self):
+        m.list_tasks = _orig_list
+
+    def test_descendants_deepest_first(self):
+        ts = store_list(Store(tree()))
+        self.assertEqual([t["uid"] for t in m.descendants(ts, "p")], ["g1", "c1", "c2"])
+        self.assertEqual(m.descendants(ts, "x"), [])
+
+    def test_descendants_cycle_safe(self):
+        ts = store_list(Store({"/l/a.ics": vtodo("a", extra=["RELATED-TO:b"]),
+                               "/l/b.ics": vtodo("b", extra=["RELATED-TO:a"])}))
+        self.assertEqual([t["uid"] for t in m.descendants(ts, "a")], ["b"])
+
+    def test_create_subtask(self):
+        with Store(tree()) as st:
+            m.create_task(st, types.SimpleNamespace(summary="New sub", description="", due="",
+                                                    priority="", parent="c1"))
+            new = [t for t in st.tasks().values() if t["summary"] == "New sub"][0]
+        self.assertEqual(new["parentUid"], "c1")
+        self.assertIn("RELATED-TO;RELTYPE=PARENT:c1", vtodo_props(st.items[new["href"]]))
+
+    def test_create_unknown_parent_rejected(self):
+        with Store(tree()) as st, self.assertRaises(m.Fail) as cm:
+            m.create_task(st, types.SimpleNamespace(summary="Orphan", description="", due="",
+                                                    priority="", parent="gone"))
+        self.assertEqual(cm.exception.kind, "input")
+        self.assertEqual(st.puts, [])
+
+    def test_create_without_parent_has_no_link(self):
+        with Store({}) as st:
+            m.create_task(st, types.SimpleNamespace(summary="Top", description="", due="", priority=""))
+        self.assertNotIn("RELATED-TO", names(vtodo_props(list(st.items.values())[0])))
+
+    def test_toggle_children_completes_open_descendants(self):
+        with Store(tree()) as st:
+            m.toggle_task(st, types.SimpleNamespace(href="/l/p.ics", children=True))
+            ts = st.tasks()
+        self.assertTrue(all(ts[u]["done"] for u in ("p", "c1", "g1", "c2")))
+        self.assertFalse(ts["x"]["done"])
+        self.assertNotIn("/l/c2.ics", st.puts)  # already done: untouched
+        self.assertEqual(ts["g1"]["parentUid"], "c1")  # links survive
+
+    def test_toggle_without_children_only_parent(self):
+        with Store(tree()) as st:
+            m.toggle_task(st, types.SimpleNamespace(href="/l/p.ics", children=False))
+            ts = st.tasks()
+        self.assertTrue(ts["p"]["done"])
+        self.assertFalse(ts["c1"]["done"])
+
+    def test_reopen_never_cascades(self):
+        items = tree()
+        items["/l/p.ics"] = vtodo("p", "Parent", done=True)
+        items["/l/c1.ics"] = vtodo("c1", "Child 1", ["RELATED-TO:p"], done=True)
+        with Store(items) as st:
+            m.toggle_task(st, types.SimpleNamespace(href="/l/p.ics", children=True))
+            ts = st.tasks()
+        self.assertFalse(ts["p"]["done"])
+        self.assertTrue(ts["c1"]["done"])
+
+    def test_delete_cascade_leaves_first(self):
+        with Store(tree()) as st:
+            m.delete_task(st, types.SimpleNamespace(href="/l/p.ics", cascade=True))
+        self.assertEqual(st.deleted, ["/l/g1.ics", "/l/c1.ics", "/l/c2.ics", "/l/p.ics"])
+        self.assertEqual(list(st.items), ["/l/x.ics"])
+
+    def test_delete_without_cascade_only_parent(self):
+        with Store(tree()) as st:
+            m.delete_task(st, types.SimpleNamespace(href="/l/p.ics", cascade=False))
+        self.assertEqual(st.deleted, ["/l/p.ics"])
+
+    def test_delete_cascade_stops_on_conflict(self):
+        with Store(tree(), conflict_on={"/l/c1.ics"}) as st, self.assertRaises(m.Fail) as cm:
+            m.delete_task(st, types.SimpleNamespace(href="/l/p.ics", cascade=True))
+        self.assertEqual(cm.exception.kind, "conflict")
+        self.assertEqual(st.deleted, ["/l/g1.ics"])  # stopped before c1; parent kept
+        self.assertIn("/l/p.ics", st.items)
+
+    def test_cli_flags_parse(self):
+        seen = {}
+        orig = m.Dav, m.pass_show, m.toggle_task, m.delete_task, m.create_task
+        try:
+            m.Dav = lambda url, u, p: Store({})
+            m.pass_show = lambda e: "x"
+            m.toggle_task = lambda dav, a: seen.setdefault("toggle", a.children)
+            m.delete_task = lambda dav, a: seen.setdefault("delete", a.cascade)
+            m.create_task = lambda dav, a: seen.setdefault("create", a.parent)
+            import contextlib, io
+            with contextlib.redirect_stdout(io.StringIO()):
+                m.main(["--url", "https://h/l/", "toggle", "--href", "/l/p.ics", "--children"])
+                m.main(["--url", "https://h/l/", "delete", "--href", "/l/p.ics", "--cascade"])
+                m.main(["--url", "https://h/l/", "create", "--summary", "s", "--parent", "p"])
+        finally:
+            m.Dav, m.pass_show, m.toggle_task, m.delete_task, m.create_task = orig
+        self.assertEqual(seen, {"toggle": True, "delete": True, "create": "p"})
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)
