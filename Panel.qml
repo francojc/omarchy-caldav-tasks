@@ -11,8 +11,9 @@ import "Model.js" as Model
 // scripts/caldav-tasks, one process at a time, with argv only (no shell).
 //
 // Keys (list): j/k or arrows move, Space toggles done, Enter or e edits,
-// n or a adds, x or Delete deletes (then y/Enter to confirm), d shows or
-// hides completed tasks, r refreshes, Esc closes.
+// n or a adds, s adds a subtask, h/← folds (or jumps to the parent), l/→
+// unfolds, x or Delete deletes (then y/Enter to confirm), d shows or hides
+// completed tasks, r refreshes, Esc closes.
 // Keys (form): Tab moves between fields, Enter saves from a one-line field,
 // Ctrl+Enter saves from the notes, Esc cancels.
 Panel {
@@ -58,7 +59,11 @@ Panel {
   }
 
   property bool showDone: setting("showCompleted", false) === true
-  readonly property var visible_: Model.visibleTasks(tasks, showDone)
+  // Folded parents, by UID. In memory only: a refresh keeps it, a shell
+  // restart clears it.
+  property var collapsed: ({})
+  // Rows: { task, depth, childCount, childDone, hasChildren, collapsed }
+  readonly property var visible_: Model.treeRows(tasks, showDone, collapsed)
   readonly property var tally: Model.counts(tasks, now)
   readonly property int openCount: tally.open
   readonly property int overdueCount: tally.overdue
@@ -70,7 +75,13 @@ Panel {
   property int cursorIndex: 0
   property string confirmHref: ""
   property string confirmSummary: ""
+  // "delete" (with confirmCount subtasks) or "complete" (confirmCount open
+  // subtasks: y completes them too, n only the parent).
+  property string confirmKind: "delete"
+  property int confirmCount: 0
   property string editingHref: ""
+  property string formParentUid: ""
+  property string formParentSummary: ""
   property string formPriority: "none"
   property string formError: ""
   property bool returnPressed: false
@@ -260,50 +271,131 @@ Panel {
   }
 
   // ---- actions ------------------------------------------------------------
-  function currentTask() {
+  function currentRow() {
     return cursorIndex >= 0 && cursorIndex < visible_.length ? visible_[cursorIndex] : null
   }
 
+  function currentTask() {
+    var r = currentRow()
+    return r ? r.task : null
+  }
+
+  // Completing a task with open subtasks asks first; reopening never does.
   function toggleDone(task) {
     if (!task || root.busy) return
+    var open = task.done ? 0 : Model.openDescendantCount(tasks, task.uid)
+    if (open > 0) {
+      root.confirmKind = "complete"
+      root.confirmCount = open
+      root.confirmHref = task.href
+      root.confirmSummary = task.summary
+      return
+    }
+    applyToggle(task, false)
+  }
+
+  function applyToggle(task, withChildren) {
     // Flip it locally first so the click lands at once; the helper's list
     // replaces this either way.
+    var also = {}
+    if (withChildren) {
+      var below = Model.descendants(tasks, task.uid)
+      for (var b = 0; b < below.length; b++) also[below[b].href] = true
+    }
     var copy = []
     for (var i = 0; i < tasks.length; i++) {
       var t = tasks[i]
-      if (t.href === task.href) {
+      if (t.href === task.href || (also[t.href] && !t.done)) {
         var flipped = {}
         for (var k in t) flipped[k] = t[k]
-        flipped.done = !t.done
+        flipped.done = t.href === task.href ? !t.done : true
         copy.push(flipped)
       } else copy.push(t)
     }
     root.tasks = copy
-    run(["toggle", "--href", task.href], "toggle")
+    run(Model.toggleArgs(task, withChildren), "toggle")
   }
 
+  function taskByHref(href) {
+    for (var i = 0; i < tasks.length; i++) if (tasks[i].href === href) return tasks[i]
+    return null
+  }
+
+  // Deleting a parent takes its subtasks with it, as Tasks.org does.
   function askDelete(task) {
     if (!task || root.busy) return
+    root.confirmKind = "delete"
+    root.confirmCount = Model.descendantCount(tasks, task.uid)
     root.confirmHref = task.href
     root.confirmSummary = task.summary
   }
 
+  // y / Enter / the confirm button. For "complete", y also completes the
+  // open subtasks; confirmOnlyParent() is n.
   function confirmDelete() {
     if (!root.confirmHref) return
     var href = root.confirmHref
+    var kind = root.confirmKind
+    var count = root.confirmCount
     root.confirmHref = ""
-    run(["delete", "--href", href], "delete")
+    if (kind === "complete") {
+      var t = taskByHref(href)
+      if (t) applyToggle(t, true)
+    } else run(Model.deleteArgs(href, count > 0), "delete")
+  }
+
+  function confirmOnlyParent() {
+    if (!root.confirmHref || root.confirmKind !== "complete") { cancelDelete(); return }
+    var t = taskByHref(root.confirmHref)
+    root.confirmHref = ""
+    if (t) applyToggle(t, false)
   }
 
   function cancelDelete() { root.confirmHref = "" }
 
+  // ---- folding --------------------------------------------------------------
+  function setCollapsed(uid, folded) {
+    if (!uid) return
+    var next = {}
+    for (var k in root.collapsed) if (root.collapsed[k]) next[k] = true
+    if (folded) next[uid] = true
+    else delete next[uid]
+    root.collapsed = next
+  }
+
+  // h / ←: fold an open parent, otherwise go to the parent row.
+  function foldOrUp() {
+    var r = currentRow()
+    if (!r) return
+    if (r.hasChildren && !r.collapsed) { setCollapsed(r.task.uid, true); return }
+    var p = Model.parentRowIndex(visible_, cursorIndex)
+    if (p >= 0) {
+      root.cursorIndex = p
+      listView.positionViewAtIndex(p, ListView.Contain)
+    }
+  }
+
+  // l / →: unfold a folded parent.
+  function unfold() {
+    var r = currentRow()
+    if (r && r.collapsed) setCollapsed(r.task.uid, false)
+  }
+
   function startCreate() { openForm(null) }
   function startEdit(task) { if (task) openForm(task) }
+  function startSubtask(parent) {
+    if (!parent || !parent.uid) return
+    openForm(null, parent)
+    // A folded parent opens up, so the new subtask is visible once saved.
+    setCollapsed(parent.uid, false)
+  }
 
-  function openForm(task) {
+  function openForm(task, parent) {
     if (root.busy) return
     root.confirmHref = ""
     root.editingHref = task ? task.href : ""
+    root.formParentUid = !task && parent ? parent.uid : ""
+    root.formParentSummary = !task && parent ? parent.summary : ""
     root.formPriority = task ? Model.priorityLevel(task.priority) : "none"
     root.formError = ""
     root.mode = "form"
@@ -349,7 +441,7 @@ Panel {
       description: c.notesField.text,
       due: c.dueField.text,
       priorityLevel: root.formPriority
-    }), "save")
+    }, root.formParentUid), "save")
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
 
@@ -413,10 +505,12 @@ Panel {
       blocked: root.mode === "form"
 
       onMoveRequested: function(dx, dy) {
-        if (dy !== 0 && !root.confirmHref) {
+        if (root.confirmHref || root.setupProblem) return
+        if (dy !== 0) {
           root.cursorIndex = Model.clampIndex(root.cursorIndex + dy, root.visible_.length)
           listView.positionViewAtIndex(root.cursorIndex, ListView.Contain)
-        }
+        } else if (dx < 0) root.foldOrUp()
+        else if (dx > 0) root.unfold()
       }
       onReturnRequested: root.returnPressed = true
       onActivateRequested: function(mods) {
@@ -435,7 +529,7 @@ Panel {
       onTextKey: function(t) {
         if (root.confirmHref) {
           if (t === "y" || t === "Y") root.confirmDelete()
-          else if (t === "n" || t === "N") root.cancelDelete()
+          else if (t === "n" || t === "N") root.confirmOnlyParent()
           return
         }
         if (root.setupProblem) {
@@ -445,6 +539,7 @@ Panel {
           return
         }
         if (t === "n" || t === "a") root.startCreate()
+        else if (t === "s") root.startSubtask(root.currentTask())
         else if (t === "e") root.startEdit(root.currentTask())
         else if (t === "r") root.refresh()
         else if (t === "d") root.showDone = !root.showDone
@@ -641,10 +736,11 @@ Panel {
 
           delegate: Item {
             id: row
-            required property var modelData
+            required property var modelData   // a tree row; the task is modelData.task
             required property int index
+            readonly property var task: modelData.task
             readonly property bool hot: root.cursorIndex === index
-            readonly property string due: root.dueLabel(modelData)
+            readonly property string due: root.dueLabel(task)
             width: ListView.view.width
             height: root.rowHeight
 
@@ -660,19 +756,48 @@ Panel {
               acceptedButtons: Qt.LeftButton | Qt.RightButton
               onEntered: root.cursorIndex = row.index
               onClicked: function(m) {
-                if (m.button === Qt.RightButton) root.toggleDone(row.modelData)
-                else root.startEdit(row.modelData)
+                if (m.button === Qt.RightButton) root.toggleDone(row.task)
+                else root.startEdit(row.task)
+              }
+            }
+
+            // fold chevron, in a fixed-width gutter after the indent so
+            // checkboxes line up per depth whether or not a row has children
+            Item {
+              id: gutter
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(2) + row.modelData.depth * Style.space(18)
+              anchors.verticalCenter: parent.verticalCenter
+              width: Style.space(16)
+              height: parent.height
+
+              Text {
+                anchors.centerIn: parent
+                visible: row.modelData.hasChildren
+                text: row.modelData.collapsed ? "󰅂" : "󰅀"
+                color: foldMouse.containsMouse ? Commons.Color.accent : root.dim
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+              MouseArea {
+                id: foldMouse
+                anchors.fill: parent
+                enabled: row.modelData.hasChildren
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onEntered: root.cursorIndex = row.index
+                onClicked: root.setCollapsed(row.task.uid, !row.modelData.collapsed)
               }
             }
 
             // checkbox
             Text {
               id: check
-              anchors.left: parent.left
-              anchors.leftMargin: Style.space(6)
+              anchors.left: gutter.right
+              anchors.leftMargin: Style.space(2)
               anchors.verticalCenter: parent.verticalCenter
-              text: row.modelData.done ? "󰄵" : "󰄱"
-              color: row.modelData.done ? Commons.Color.accent : (checkMouse.containsMouse ? Commons.Color.accent : root.fg)
+              text: row.task.done ? "󰄵" : "󰄱"
+              color: row.task.done ? Commons.Color.accent : (checkMouse.containsMouse ? Commons.Color.accent : root.fg)
               font.family: Style.font.family
               font.pixelSize: Style.font.icon
 
@@ -683,7 +808,7 @@ Panel {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onEntered: root.cursorIndex = row.index
-                onClicked: root.toggleDone(row.modelData)
+                onClicked: root.toggleDone(row.task)
               }
             }
 
@@ -694,9 +819,9 @@ Panel {
               anchors.right: meta.left
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              text: row.modelData.summary
-              color: row.modelData.done ? root.dim : root.fg
-              font.strikeout: row.modelData.done
+              text: row.task.summary
+              color: row.task.done ? root.dim : root.fg
+              font.strikeout: row.task.done
             }
 
             Row {
@@ -706,8 +831,16 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
 
+              // subtask progress, e.g. 2/5
               PlainText {
-                visible: row.modelData.description !== ""
+                visible: row.modelData.hasChildren
+                anchors.verticalCenter: parent.verticalCenter
+                text: Commons.I18n.formatNumber(row.modelData.childDone) + "/" + Commons.I18n.formatNumber(row.modelData.childCount)
+                color: row.modelData.childDone === row.modelData.childCount ? Commons.Color.accent : root.dim
+                font.pixelSize: Style.font.bodySmall
+              }
+              PlainText {
+                visible: row.task.description !== ""
                 anchors.verticalCenter: parent.verticalCenter
                 text: "󱇗"
                 color: root.dim
@@ -716,14 +849,14 @@ Panel {
                 visible: row.due !== ""
                 anchors.verticalCenter: parent.verticalCenter
                 text: row.due
-                color: root.dueColor(row.modelData)
+                color: root.dueColor(row.task)
                 font.pixelSize: Style.font.bodySmall
               }
               PlainText {
-                visible: row.modelData.priority > 0
+                visible: row.task.priority > 0
                 anchors.verticalCenter: parent.verticalCenter
                 text: "󰈻"
-                color: root.priorityColor(row.modelData.priority)
+                color: root.priorityColor(row.task.priority)
               }
             }
 
@@ -737,16 +870,22 @@ Panel {
               spacing: 0
 
               Button {
+                iconText: "󰐕"
+                tooltipText: strings.t("row.subtask")
+                horizontalPadding: Style.space(5)
+                onClicked: root.startSubtask(row.task)
+              }
+              Button {
                 iconText: "󰏫"
                 tooltipText: strings.t("row.edit")
                 horizontalPadding: Style.space(5)
-                onClicked: root.startEdit(row.modelData)
+                onClicked: root.startEdit(row.task)
               }
               Button {
                 iconText: "󰧧"
                 tooltipText: strings.t("row.delete")
                 horizontalPadding: Style.space(5)
-                onClicked: root.askDelete(row.modelData)
+                onClicked: root.askDelete(row.task)
               }
             }
           }
@@ -758,8 +897,9 @@ Panel {
           width: parent.width
           height: confirmRow.implicitHeight + Style.space(12)
           radius: Style.cornerRadius
-          color: Util.alpha(Commons.Color.urgent, 0.14)
-          border.color: Util.alpha(Commons.Color.urgent, 0.6)
+          readonly property color tone: root.confirmKind === "complete" ? Commons.Color.accent : Commons.Color.urgent
+          color: Util.alpha(tone, 0.14)
+          border.color: Util.alpha(tone, 0.6)
           border.width: Style.normalBorderWidth
 
           Item {
@@ -774,18 +914,40 @@ Panel {
               anchors.right: confirmButtons.left
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              text: strings.t("confirm.delete").arg(root.confirmSummary)
+              wrapMode: Text.WordWrap
+              elide: Text.ElideNone
+              text: root.confirmKind === "complete"
+                ? strings.tn("confirm.complete", root.confirmCount).arg(root.confirmSummary).arg(Commons.I18n.formatNumber(root.confirmCount))
+                : root.confirmCount > 0
+                  ? strings.tn("confirm.deleteTree", root.confirmCount).arg(root.confirmSummary).arg(Commons.I18n.formatNumber(root.confirmCount))
+                  : strings.t("confirm.delete").arg(root.confirmSummary)
             }
             Row {
               id: confirmButtons
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
-              Button { text: strings.t("confirm.cancel"); bordered: true; onClicked: root.cancelDelete() }
               Button {
+                visible: root.confirmKind !== "complete"
+                text: strings.t("confirm.cancel"); bordered: true; onClicked: root.cancelDelete()
+              }
+              Button {
+                visible: root.confirmKind !== "complete"
                 text: strings.t("confirm.ok")
                 bordered: true
                 foreground: Commons.Color.urgent
+                onClicked: root.confirmDelete()
+              }
+              Button {
+                visible: root.confirmKind === "complete"
+                text: strings.t("confirm.onlyParent"); tooltipText: "n"; bordered: true
+                onClicked: root.confirmOnlyParent()
+              }
+              Button {
+                visible: root.confirmKind === "complete"
+                text: strings.t("confirm.completeAll"); tooltipText: "y"
+                bordered: true
+                selected: true
                 onClicked: root.confirmDelete()
               }
             }
@@ -807,6 +969,8 @@ Panel {
           color: Util.alpha(Commons.Color.popups.text, 0.4)
           font.pixelSize: Style.font.caption
           horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          elide: Text.ElideNone
           text: root.setupProblem ? strings.t("setup.hints") : strings.t("panel.hints")
         }
       }
@@ -820,10 +984,19 @@ Panel {
 
         PlainText {
           width: parent.width
-          text: root.editingHref ? strings.t("form.editTitle") : strings.t("form.newTitle")
+          text: root.editingHref ? strings.t("form.editTitle")
+            : root.formParentUid ? strings.t("form.newSubtaskTitle") : strings.t("form.newTitle")
           font.pixelSize: Style.font.heading
           font.bold: true
+          bottomPadding: root.formParentUid ? 0 : Style.space(4)
+        }
+        PlainText {
+          visible: root.formParentUid !== "" && !root.editingHref
+          width: parent.width
+          color: root.dim
+          font.pixelSize: Style.font.bodySmall
           bottomPadding: Style.space(4)
+          text: strings.t("form.subtaskOf").arg(root.formParentSummary)
         }
 
         PlainText { text: strings.t("form.title"); color: root.dim; font.pixelSize: Style.font.caption }
