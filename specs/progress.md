@@ -87,7 +87,7 @@
 
 ### Deferred or Cut
 
-- Subtasks: blocked on Mailbox.org (drops `RELATED-TO`); unblocked by the Radicale move – planned for v2.1.0.
+- Subtasks: shipped in v2.1.0 (Radicale keeps `RELATED-TO`).
 
 ## Technical Debt
 
@@ -174,3 +174,4 @@
 | v1.1.1 | 2026-12-06 | Offline `caldav-tasks` tests, due/sort edge tests, release runs both test files |
 | v1.2.0 | 2026-12-10 | mirador tile (`scripts/mirador-panel`) |
 | v2.0.0 | 2026-12-19 | Renamed to `jeridf.caldav-tasks`; server-neutral; Radicale backend (BREAKING) |
+| v2.1.0 | 2026-12-19 | Subtasks in panel and mirador: tree, fold, add subtask, cascade complete/delete |

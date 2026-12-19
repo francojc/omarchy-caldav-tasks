@@ -33,7 +33,7 @@
 #### Non-Goals
 
 - Not a general CalDAV client – Radicale + Tasks.org is the tested pair; other servers that store VTODOs as written should work.
-- No full recurrence engine (RRULE rollover), subtask trees, or category management unless explicitly prioritized.
+- No full recurrence engine (RRULE rollover) or category management unless explicitly prioritized. Subtask trees shipped in v2.1.0 (display, add, fold, cascade; no re-parenting).
 - No secrets in the plugin, settings, or argv – credentials stay in `pass`.
 - No calendar events (VEVENT).
 

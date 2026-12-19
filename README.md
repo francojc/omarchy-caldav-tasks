@@ -61,11 +61,14 @@ Update later with `omarchy plugin update jeridf.caldav-tasks`.
 | Bar: left click | Open/close panel |
 | Bar: right click | Open straight into "New task" |
 | Bar: middle click | Refresh |
-| List: `j`/`k`, arrows | Move |
-| List: `Space` / right-click / checkbox | Toggle done |
+| List: `j`/`k`, `↑`/`↓` | Move |
+| List: `Space` / right-click / checkbox | Toggle done (a parent with open subtasks asks: `y` all, `n` only it, `Esc` cancel) |
 | List: `Enter`, `e`, click | Edit |
 | List: `n`, `a` | New task |
-| List: `x`, `Delete` | Delete (confirm with `y`/`Enter`, cancel `n`/`Esc`) |
+| List: `s`, row `+` | New subtask of the selected task |
+| List: `h`/`←` | Fold a parent; on a subtask, go to its parent |
+| List: `l`/`→`, chevron click | Unfold |
+| List: `x`, `Delete` | Delete (confirm with `y`/`Enter`, cancel `n`/`Esc`); a parent takes its subtasks with it |
 | List: `d` | Show/hide completed |
 | List: `r` | Refresh |
 | Form: `Tab` | Next field |
@@ -108,11 +111,14 @@ Then put `{ widget = "tasks", width = 34 }` in `[layout]` (e.g. in place of `tod
 
 | Key | Action |
 | --- | --- |
-| `j`/`k`, arrows, `g`/`G`, PgUp/PgDn | Move |
-| `Space`, right-click, click the box | Toggle done |
+| `j`/`k`, `↑`/`↓`, `g`/`G`, PgUp/PgDn | Move |
+| `Space`, right-click, click the box | Toggle done (a parent with open subtasks asks: `y` all, `n` only it, `Esc` cancel) |
 | `Enter`, `e` | Edit |
 | `n`, `a` | New task |
-| `x`, `Delete` | Delete (`y`/`n`) |
+| `s` | New subtask of the selected task |
+| `h`/`←` | Fold a parent; on a subtask, go to its parent |
+| `l`/`→`, click `▸`/`▾` | Unfold / toggle fold |
+| `x`, `Delete` | Delete (`y`/`n`); a parent takes its subtasks with it |
 | `d` | Show/hide completed |
 | `r` | Refresh |
 | `D` | Setup check in a floating terminal (unlocks GPG) |
@@ -136,10 +142,21 @@ While the form is open the tile captures input, so typing `q` or `t` goes into t
 
 Network: HTTPS to the configured collection only, 20 s timeout, 8 MiB response cap, ≤1000 tasks.
 
+## Subtasks
+
+Subtasks are tasks with a `RELATED-TO` link to their parent's `UID` – what Tasks.org writes (bare, which RFC 5545 reads as `RELTYPE=PARENT`). They show indented under the parent, at any depth (indentation stops growing after four levels), with a `done/total` count on the parent. Siblings sort like the top level: due date, priority, title.
+
+- Hiding completed tasks hides done subtasks too, but a done parent stays (dimmed) while any of its subtasks is open.
+- A subtask whose parent isn't in the list shows at the top level. Parent loops show once instead of vanishing.
+- Folds are kept until the shell (or mirador) restarts.
+- Completing a parent with open subtasks asks first; reopening never touches subtasks. Deleting a parent deletes its subtasks, deepest first, like Tasks.org.
+- Editing never moves a task to another parent; do that on the phone.
+- The server must keep `RELATED-TO`. Radicale does; Mailbox.org (Open-Xchange) drops it.
+
 ## Limits
 
 - Recurring tasks (RRULE) are toggled as a single item; no next-occurrence rollover.
-- Subtasks, categories, and start dates are kept but not shown or edited.
+- Categories and start dates are kept but not shown or edited.
 - If GPG is locked, the bar shows a key icon; press `t` in the panel (or run `doctor` in a terminal), then refresh.
 
 ## Development

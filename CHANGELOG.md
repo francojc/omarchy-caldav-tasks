@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0 – 2026-12-19
+
+### Added
+
+- **Subtasks**, in the bar panel and the mirador tile. Tasks linked with `RELATED-TO` (as Tasks.org writes them) show indented under their parent with a `done/total` count; `h`/`←` folds (or jumps to the parent), `l`/`→` unfolds, `s` adds a subtask. Completing a parent with open subtasks asks whether to complete them too; deleting a parent deletes its subtasks.
+- Helper: `parentUid` on every task (`RELATED-TO` bare or `RELTYPE=PARENT`; `RELTYPE=CHILD` applied to the child), `create --parent UID`, `toggle --children`, `delete --cascade` (deepest first, stops at the first conflict).
+- `Model.treeRows` and `tree_rows` (mirador) with a shared fixture, `tests/fixtures/tree.json`, so both front ends order the tree the same way.
+
+### Changed
+
+- Panel hints wrap instead of being cut off. mirador rows reserve a two-column fold gutter.
+
 ## 2.0.0 – 2026-12-19
 
 ### Changed (BREAKING)

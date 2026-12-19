@@ -20,3 +20,15 @@ helper update --href "$href" --due '' --description '' | show
 helper update --href "$href" --due 'garbage' | jq -c '{ok, kind, error}' || true
 helper delete --href '/other/list/x.ics' | jq -c '{ok, kind, error}' || true
 helper delete --href "$href" | show
+
+# Subtasks: parent + child + grandchild, complete with --children, cascade delete.
+tree() { jq -c '[.ok, .error, (.tasks[]? | select(.summary | startswith("ZZ")) | {summary, done, parent: .parentUid})]'; }
+helper create --summary 'ZZ parent' | tree
+puid=$(helper list | jq -r '.tasks[] | select(.summary == "ZZ parent") | .uid')
+phref=$(helper list | jq -r '.tasks[] | select(.summary == "ZZ parent") | .href')
+helper create --summary 'ZZ child' --parent "$puid" | tree
+cuid=$(helper list | jq -r '.tasks[] | select(.summary == "ZZ child") | .uid')
+helper create --summary 'ZZ grandchild' --parent "$cuid" | tree
+helper create --summary 'ZZ orphan' --parent 'no-such-uid' | jq -c '{ok, kind, error}' || true
+helper toggle --href "$phref" --children | tree
+helper delete --href "$phref" --cascade | tree

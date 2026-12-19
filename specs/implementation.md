@@ -40,8 +40,8 @@ jeridf.caldav-tasks/
 
 1. **`scripts/caldav-tasks`**
    - **Purpose:** All network and iCalendar work; credentials from `pass`
-   - **Public Interface:** subcommands `list`, `create`, `update --href`, `toggle --href`, `delete --href`, `doctor [--json]` (fields: `--summary`, `--description`, `--due`, `--priority`); every write returns the fresh task list as JSON
-   - **Internals:** `unfold`/`fold`, `split_prop`, `escape`/`unescape`, `parse_ical_date`, `parse_due_input`, `task_from_ics`, `edit_vtodo`, `list_tasks`, `put` (If-Match / If-None-Match), `propfind_collections`, `doctor`
+   - **Public Interface:** subcommands `list`, `create [--parent UID]`, `update --href`, `toggle --href [--children]`, `delete --href [--cascade]`, `doctor [--json]` (fields: `--summary`, `--description`, `--due`, `--priority`); tasks carry `uid` and `parentUid` (from `RELATED-TO`); every write returns the fresh task list as JSON
+   - **Internals:** `unfold`/`fold`, `split_prop`, `escape`/`unescape`, `parse_ical_date`, `parse_due_input`, `task_from_ics`, `link_children`, `descendants`, `edit_vtodo`, `list_tasks`, `set_done`, `put` (If-Match / If-None-Match), `propfind_collections`, `doctor`
    - **Dependencies:** Python stdlib, `pass`, GnuPG
 
 2. **`Panel.qml` + `Model.js`**
