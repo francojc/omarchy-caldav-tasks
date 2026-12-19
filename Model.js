@@ -46,7 +46,9 @@ function sanitizeTasks(raw) {
       dueTime: /^\d{2}:\d{2}$/.test(t.dueTime) ? t.dueTime : "",
       dueEpoch: isFinite(Number(t.dueEpoch)) ? Number(t.dueEpoch) : 0,
       dueAllDay: t.dueAllDay === true,
-      hasRecurrence: t.hasRecurrence === true
+      hasRecurrence: t.hasRecurrence === true,
+      uid: str(t.uid, 200),
+      parentUid: str(t.parentUid, 200)
     })
   }
   return out
@@ -96,6 +98,135 @@ function sortTasks(tasks) {
   return copy
 }
 
+// ---- subtasks ------------------------------------------------------------
+
+var MAX_DEPTH = 4   // indentation stops growing here; deeper tasks still show
+
+// Rows for the list: each task followed by its subtasks, siblings in
+// sortTasks order. A task whose parent is missing (deleted, other list) is a
+// root. Cycles can't hang it: every task is placed once, and tasks only
+// reachable through a cycle become roots.
+//
+// With completed tasks hidden, a done task still shows when an open task
+// sits below it, so the open subtask keeps its context.
+//
+// collapsed: { uid: true } – those tasks' subtasks are left out.
+// Row: { task, depth, childCount, childDone, hasChildren, collapsed }
+function treeRows(tasks, showDone, collapsed) {
+  collapsed = collapsed || {}
+  var byUid = {}, i
+  for (i = 0; i < tasks.length; i++)
+    if (tasks[i].uid && !byUid[tasks[i].uid]) byUid[tasks[i].uid] = tasks[i]
+  function parentOf(t) {
+    var p = t.parentUid && byUid[t.parentUid]
+    return p && p !== t ? p : null
+  }
+  var kids = {}, roots = []
+  for (i = 0; i < tasks.length; i++) {
+    var p = parentOf(tasks[i])
+    if (p) (kids[p.uid] = kids[p.uid] || []).push(tasks[i])
+    else roots.push(tasks[i])
+  }
+  function childrenOf(t) { return t.uid && kids[t.uid] ? kids[t.uid] : [] }
+
+  // Does t, or anything below it, still need doing? (memoised, cycle-safe)
+  var openMemo = {}
+  function hasOpen(t, stack) {
+    if (!t.done) return true
+    if (t.href in openMemo) return openMemo[t.href]
+    stack = stack || {}
+    if (stack[t.href]) return false
+    stack[t.href] = true
+    var c = childrenOf(t), r = false
+    for (var j = 0; j < c.length && !r; j++) r = hasOpen(c[j], stack)
+    openMemo[t.href] = r
+    return r
+  }
+
+  var rows = [], placed = {}
+  function place(t, depth) {
+    if (placed[t.href]) return
+    placed[t.href] = true
+    var c = childrenOf(t), done = 0
+    for (var j = 0; j < c.length; j++) if (c[j].done) done++
+    var folded = c.length > 0 && collapsed[t.uid] === true
+    rows.push({ task: t, depth: Math.min(depth, MAX_DEPTH), childCount: c.length,
+                childDone: done, hasChildren: c.length > 0, collapsed: folded })
+    if (folded) return
+    var shown = sortTasks(c.filter(function(k) { return showDone || hasOpen(k) }))
+    for (var k = 0; k < shown.length; k++) place(shown[k], depth + 1)
+  }
+  function placeAll(list) {
+    var shown = sortTasks(list.filter(function(t) { return showDone || hasOpen(t) }))
+    for (var j = 0; j < shown.length; j++) place(shown[j], 0)
+  }
+  placeAll(roots)
+  // Tasks in a parent loop (a → b → a) are nobody's root. Show the first
+  // member at the top level; the rest of the loop hangs below it as usual.
+  function inLoop(t) {
+    var seen = {}
+    for (var q = parentOf(t); q; q = parentOf(q)) {
+      if (q === t) return true
+      if (seen[q.href]) return false
+      seen[q.href] = true
+    }
+    return false
+  }
+  var loops = sortTasks(tasks.filter(function(t) { return !placed[t.href] && inLoop(t) }))
+  for (i = 0; i < loops.length; i++) if (!placed[loops[i].href]) placeAll([loops[i]])
+  return rows
+}
+
+// Every task below uid (any depth), cycle-safe.
+function descendants(tasks, uid) {
+  var kids = {}, i
+  for (i = 0; i < tasks.length; i++) {
+    var p = tasks[i].parentUid
+    if (p && p !== tasks[i].uid) (kids[p] = kids[p] || []).push(tasks[i])
+  }
+  var out = [], seen = {}
+  seen[uid] = true
+  ;(function walk(u) {
+    var c = kids[u] || []
+    for (var j = 0; j < c.length; j++) {
+      if (seen[c[j].uid]) continue
+      seen[c[j].uid] = true
+      out.push(c[j])
+      walk(c[j].uid)
+    }
+  })(uid)
+  return out
+}
+
+function openDescendantCount(tasks, uid) {
+  return uid ? descendants(tasks, uid).filter(function(t) { return !t.done }).length : 0
+}
+
+function descendantCount(tasks, uid) {
+  return uid ? descendants(tasks, uid).length : 0
+}
+
+// Index of the row for the parent of rows[i], or -1.
+function parentRowIndex(rows, i) {
+  if (i < 0 || i >= rows.length) return -1
+  var p = rows[i].task.parentUid
+  if (!p) return -1
+  for (var j = i - 1; j >= 0; j--) if (rows[j].task.uid === p) return j
+  return -1
+}
+
+function toggleArgs(task, withChildren) {
+  var a = ["toggle", "--href", task.href]
+  if (withChildren) a.push("--children")
+  return a
+}
+
+function deleteArgs(href, cascade) {
+  var a = ["delete", "--href", href]
+  if (cascade) a.push("--cascade")
+  return a
+}
+
 function visibleTasks(tasks, showDone) {
   var sorted = sortTasks(tasks)
   return showDone ? sorted : sorted.filter(function(t) { return !t.done })
@@ -136,12 +267,13 @@ function dueInputValid(text) {
 
 // Arguments after the global flags for a save from the form. Every value is
 // its own argv entry: nothing here goes through a shell.
-function saveArgs(href, form) {
+function saveArgs(href, form, parentUid) {
   var args = href ? ["update", "--href", href] : ["create"]
   args.push("--summary", String(form.summary || "").trim())
   args.push("--description", String(form.description || ""))
   args.push("--due", String(form.due || "").trim())
   args.push("--priority", String(priorityValue(form.priorityLevel)))
+  if (!href && parentUid) args.push("--parent", String(parentUid))
   return args
 }
 

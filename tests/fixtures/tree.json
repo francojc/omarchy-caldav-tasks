@@ -1,0 +1,161 @@
+{
+  "comment": "Shared by tests/model.test.mjs (Model.treeRows) and tests/mirador_panel_test.py (tree_rows). Row: \"<depth> <uid> <childDone>/<childCount>[ folded]\".",
+  "tasks": [
+    {
+      "href": "/l/a.ics",
+      "uid": "a",
+      "summary": "Alpha",
+      "dueDate": "2026-12-20"
+    },
+    {
+      "href": "/l/a1.ics",
+      "uid": "a1",
+      "summary": "Write",
+      "dueDate": "2026-12-22",
+      "parentUid": "a"
+    },
+    {
+      "href": "/l/a2.ics",
+      "uid": "a2",
+      "summary": "Read",
+      "parentUid": "a"
+    },
+    {
+      "href": "/l/a3.ics",
+      "uid": "a3",
+      "summary": "Draft",
+      "dueDate": "2026-12-21",
+      "parentUid": "a",
+      "done": true
+    },
+    {
+      "href": "/l/g.ics",
+      "uid": "g",
+      "summary": "Outline",
+      "parentUid": "a2",
+      "priority": 1
+    },
+    {
+      "href": "/l/b.ics",
+      "uid": "b",
+      "summary": "Bravo",
+      "done": true
+    },
+    {
+      "href": "/l/b1.ics",
+      "uid": "b1",
+      "summary": "Open under done",
+      "parentUid": "b"
+    },
+    {
+      "href": "/l/c.ics",
+      "uid": "c",
+      "summary": "Charlie",
+      "done": true
+    },
+    {
+      "href": "/l/c1.ics",
+      "uid": "c1",
+      "summary": "Done under done",
+      "parentUid": "c",
+      "done": true
+    },
+    {
+      "href": "/l/o.ics",
+      "uid": "o",
+      "summary": "Orphan",
+      "parentUid": "missing",
+      "dueDate": "2026-12-19"
+    },
+    {
+      "href": "/l/l1.ics",
+      "uid": "l1",
+      "summary": "Loop one",
+      "parentUid": "l2"
+    },
+    {
+      "href": "/l/l2.ics",
+      "uid": "l2",
+      "summary": "Loop two",
+      "parentUid": "l1"
+    },
+    {
+      "href": "/l/z.ics",
+      "uid": "z",
+      "summary": "Zulu",
+      "priority": 1
+    }
+  ],
+  "cases": [
+    {
+      "showDone": false,
+      "collapsed": {},
+      "rows": [
+        "0 o 0/0",
+        "0 a 1/3",
+        "1 a1 0/0",
+        "1 a2 0/1",
+        "2 g 0/0",
+        "0 z 0/0",
+        "0 b 0/1",
+        "1 b1 0/0",
+        "0 l1 0/1",
+        "1 l2 0/1"
+      ]
+    },
+    {
+      "showDone": true,
+      "collapsed": {},
+      "rows": [
+        "0 o 0/0",
+        "0 a 1/3",
+        "1 a1 0/0",
+        "1 a2 0/1",
+        "2 g 0/0",
+        "1 a3 0/0",
+        "0 z 0/0",
+        "0 b 0/1",
+        "1 b1 0/0",
+        "0 c 1/1",
+        "1 c1 0/0",
+        "0 l1 0/1",
+        "1 l2 0/1"
+      ]
+    },
+    {
+      "showDone": false,
+      "collapsed": {
+        "a": true
+      },
+      "rows": [
+        "0 o 0/0",
+        "0 a 1/3 folded",
+        "0 z 0/0",
+        "0 b 0/1",
+        "1 b1 0/0",
+        "0 l1 0/1",
+        "1 l2 0/1"
+      ]
+    },
+    {
+      "showDone": true,
+      "collapsed": {
+        "a2": true,
+        "b": true
+      },
+      "rows": [
+        "0 o 0/0",
+        "0 a 1/3",
+        "1 a1 0/0",
+        "1 a2 0/1 folded",
+        "1 a3 0/0",
+        "0 z 0/0",
+        "0 b 0/1 folded",
+        "0 c 1/1",
+        "1 c1 0/0",
+        "0 l1 0/1",
+        "1 l2 0/1"
+      ]
+    }
+  ]
+}

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 
 const src = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
 const M = {}
-vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, parseResult, clampIndex})", { M })
+vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, parseResult, clampIndex, treeRows, descendants, openDescendantCount, descendantCount, parentRowIndex, toggleArgs, deleteArgs})", { M })
 
 const now = new Date(2026, 11, 6, 12, 0)
 const t = (o) => M.sanitizeTasks([{ href: "/caldav/MzU/a.ics", summary: "x", ...o }])[0]
@@ -151,5 +151,62 @@ assert.equal(M.doctorCommand("/x", "https://e.com/'; rm -rf ~; '", "U", "P"), nu
 assert.equal(M.doctorCommand("/x", "https://e.com/a/", "U$(id)", "P"), null)
 assert.equal(M.doctorCommand("/x", "https://e.com/a/", "../../etc", "P"), null)
 assert.equal(M.doctorCommand("/it's", "https://e.com/a/", "U", "P").startsWith("python3 -I '/it'\\''s'"), true)
+
+// ---- subtasks ----------------------------------------------------------------
+
+// sanitize keeps the link fields, bounded
+const linked = M.sanitizeTasks([{ href: "/l/a.ics", uid: "u".repeat(300), parentUid: 7 }])[0]
+assert.equal(linked.uid.length, 200)
+assert.equal(linked.parentUid, "7")
+assert.equal(M.sanitizeTasks([{ href: "/l/a.ics" }])[0].parentUid, "")
+
+// shared fixture: same rows as the mirador tile (tests/mirador_panel_test.py)
+const fx = JSON.parse(readFileSync(new URL("./fixtures/tree.json", import.meta.url), "utf8"))
+const fxTasks = M.sanitizeTasks(fx.tasks)
+const rowKey = (r) => `${r.depth} ${r.task.uid} ${r.childDone}/${r.childCount}${r.collapsed ? " folded" : ""}`
+for (const c of fx.cases)
+  assert.deepEqual([...M.treeRows(fxTasks, c.showDone, c.collapsed).map(rowKey)], c.rows, JSON.stringify(c.collapsed))
+
+// what the fixture pins, spelled out
+const open = [...M.treeRows(fxTasks, false, {}).map((r) => r.task.uid)]
+assert.ok(open.indexOf("a1") === open.indexOf("a") + 1, "children right after parent")
+assert.ok(open.indexOf("a1") < open.indexOf("a2"), "siblings: dated before undated")
+assert.ok(open.includes("o"), "orphan shown as a root")
+assert.ok(open.includes("b") && open.includes("b1"), "done parent kept as context for an open child")
+assert.ok(!open.includes("c") && !open.includes("a3"), "done-only branches hidden")
+assert.deepEqual(open.filter((u) => u === "l1" || u === "l2"), ["l1", "l2"], "loop shown once, not dropped")
+
+// no flat-list regression: every task appears exactly once when showing all
+const all = M.treeRows(fxTasks, true, {}).map((r) => r.task.href)
+assert.equal(all.length, fxTasks.length)
+assert.equal(new Set(all).size, fxTasks.length)
+
+// self-parent is a root, not a loop
+assert.deepEqual([...M.treeRows(M.sanitizeTasks([{ href: "/l/s.ics", uid: "s", parentUid: "s", summary: "Self" }]), false, {}).map(rowKey)], ["0 s 0/0"])
+
+// depth cap: indentation stops at 4, nothing is lost
+const chain = []
+for (let i = 0; i < 7; i++) chain.push({ href: `/l/d${i}.ics`, uid: `d${i}`, summary: `D${i}`, parentUid: i ? `d${i - 1}` : "" })
+assert.deepEqual([...M.treeRows(M.sanitizeTasks(chain), false, {}).map((r) => r.depth)], [0, 1, 2, 3, 4, 4, 4])
+
+// counts for the confirmations
+assert.equal(M.descendantCount(fxTasks, "a"), 4)
+assert.equal(M.openDescendantCount(fxTasks, "a"), 3)
+assert.equal(M.openDescendantCount(fxTasks, ""), 0)
+assert.equal(M.descendantCount(fxTasks, "l1"), 1, "loop counted once")
+
+// h: jump to the parent row
+const rows = M.treeRows(fxTasks, false, {})
+assert.equal(rows[M.parentRowIndex(rows, open.indexOf("g"))].task.uid, "a2")
+assert.equal(M.parentRowIndex(rows, open.indexOf("a")), -1)
+assert.equal(M.parentRowIndex(rows, open.indexOf("o")), -1, "orphan: parent not listed")
+
+// argv for subtasks
+assert.deepEqual([...M.saveArgs("", { summary: "s" }, "p1")].slice(-2), ["--parent", "p1"])
+assert.ok(!M.saveArgs("/l/a.ics", { summary: "s" }, "p1").includes("--parent"), "edit never re-parents")
+assert.ok(!M.saveArgs("", { summary: "s" }).includes("--parent"))
+assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics" }, true)], ["toggle", "--href", "/l/a.ics", "--children"])
+assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics" }, false)], ["toggle", "--href", "/l/a.ics"])
+assert.deepEqual([...M.deleteArgs("/l/a.ics", true)], ["delete", "--href", "/l/a.ics", "--cascade"])
 
 console.log("model tests: ok")
