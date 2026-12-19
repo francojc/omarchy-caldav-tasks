@@ -33,8 +33,12 @@ for name in ("create", "update"):
     p.add_argument("--description")
     p.add_argument("--due")
     p.add_argument("--priority")
+    if name == "create":
+        p.add_argument("--parent")
 for name in ("toggle", "delete"):
-    sub.add_parser(name).add_argument("--href")
+    p = sub.add_parser(name)
+    p.add_argument("--href")
+    p.add_argument("--children" if name == "toggle" else "--cascade", action="store_true")
 a = ap.parse_args()
 
 tasks = json.load(open(state)) if os.path.exists(state) else []
@@ -56,6 +60,18 @@ def due(text):
     return text[:10]
 
 
+def below(uid):
+    out, seen, todo = [], {uid}, [uid]
+    while todo:
+        u = todo.pop()
+        for t in tasks:
+            if t.get("parentUid") == u and t.get("uid") not in seen:
+                seen.add(t.get("uid"))
+                out.append(t)
+                todo.append(t.get("uid"))
+    return out
+
+
 def find(href):
     for t in tasks:
         if t["href"] == href:
@@ -65,7 +81,11 @@ def find(href):
 
 
 if a.cmd == "create":
-    tasks.append({"href": "/caldav/MzU/%s.ics" % uuid.uuid4(), "summary": a.summary,
+    u = str(uuid.uuid4())
+    if a.parent and not any(t.get("uid") == a.parent for t in tasks):
+        print(json.dumps({"ok": False, "kind": "input", "error": "The parent task is not in this list any more"}))
+        sys.exit(1)
+    tasks.append({"href": "/caldav/MzU/%s.ics" % u, "uid": u, "parentUid": a.parent or "", "summary": a.summary,
                   "description": a.description or "", "done": False,
                   "priority": int(a.priority or 0), "dueDate": due(a.due), "dueTime": "",
                   "dueEpoch": 0, "dueAllDay": True, "hasRecurrence": False})
@@ -76,8 +96,15 @@ elif a.cmd == "update":
 elif a.cmd == "toggle":
     t = find(a.href)
     t["done"] = not t["done"]
+    if t["done"] and a.children:
+        for c in below(t.get("uid")):
+            c["done"] = True
 elif a.cmd == "delete":
-    tasks.remove(find(a.href))
+    t = find(a.href)
+    if a.cascade:
+        for c in below(t.get("uid")):
+            tasks.remove(c)
+    tasks.remove(t)
 
 json.dump(tasks, open(state, "w"))
 print(json.dumps({"ok": True, "tasks": tasks}))

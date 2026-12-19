@@ -424,6 +424,9 @@ class Panel:
         self.sel = 0
         self.top = 0
         self.mode = "list"  # list | form | confirm
+        # confirm: {"kind": "delete"|"complete", "href", "summary", "count"}
+        self.confirm = None
+        self.collapsed = set()  # folded parents, by UID (in memory only)
         self.form = None
         self.pending_toggle = set()
         self.jobs = queue.Queue()
@@ -611,17 +614,25 @@ class Panel:
 
     # ---- state helpers ---------------------------------------------------------
 
+    def rows_(self):
+        return tree_rows(self.tasks, self.show_done, self.collapsed)
+
     def visible(self):
-        s = sort_tasks(self.tasks)
-        return s if self.show_done else [t for t in s if not t["done"]]
+        return [r["task"] for r in self.rows_()]
+
+    def current_row(self):
+        rows = self.rows_()
+        return rows[self.sel] if 0 <= self.sel < len(rows) else None
 
     def current(self):
-        vis = self.visible()
-        return vis[self.sel] if 0 <= self.sel < len(vis) else None
+        r = self.current_row()
+        return r["task"] if r else None
 
-    def open_form(self, task):
+    def open_form(self, task, parent=None):
         self.form = {
             "href": task["href"] if task else "",
+            "parent_uid": parent["uid"] if parent and not task else "",
+            "parent_summary": parent["summary"] if parent and not task else "",
             "fields": [Field(task["summary"] if task else ""),
                        Field(due_input(task)),
                        None,
@@ -648,7 +659,7 @@ class Panel:
         if f["href"]:
             self.submit("update", ["--href", f["href"]] + args)
         else:
-            self.submit("create", args)
+            self.submit("create", args + (["--parent", f["parent_uid"]] if f["parent_uid"] else []))
 
     def launch_doctor(self):
         c = self.config
@@ -705,7 +716,20 @@ class Panel:
             self.open_form(self.current())
         elif k in ("n", "a"):
             self.open_form(None)
+        elif k == "s" and self.current() and self.current()["uid"]:
+            parent = self.current()
+            self.collapsed.discard(parent["uid"])
+            self.open_form(None, parent)
+        elif k in ("h", "Left"):
+            self.fold_or_up()
+        elif k in ("l", "Right"):
+            r = self.current_row()
+            if r and r["collapsed"]:
+                self.collapsed.discard(r["task"]["uid"])
         elif k in ("x", "Delete") and self.current():
+            t = self.current()
+            self.confirm = {"kind": "delete", "href": t["href"], "summary": t["summary"],
+                            "count": len(descendants(self.tasks, t["uid"]))}
             self.mode = "confirm"
         elif k == "d":
             self.show_done = not self.show_done
@@ -716,20 +740,52 @@ class Panel:
             self.launch_doctor()
         self.sel = max(0, min(self.sel, len(self.visible()) - 1))
 
-    def toggle(self):
-        t = self.current()
-        if t and t["href"] not in self.pending_toggle:
-            self.pending_toggle.add(t["href"])
-            self.submit("toggle", ["--href", t["href"]], ctx=t["href"])
+    def fold_or_up(self):
+        """h / Left: fold an open parent, otherwise move to the parent row."""
+        rows = self.rows_()
+        if not 0 <= self.sel < len(rows):
+            return
+        r = rows[self.sel]
+        if r["has_children"] and not r["collapsed"]:
+            self.collapsed.add(r["task"]["uid"])
+            return
+        p = r["task"]["parentUid"]
+        for j in range(self.sel - 1, -1, -1):
+            if p and rows[j]["task"]["uid"] == p:
+                self.sel = j
+                return
+
+    def toggle(self, t=None):
+        t = t or self.current()
+        if not t or t["href"] in self.pending_toggle:
+            return
+        if not t["done"]:
+            open_below = sum(1 for d in descendants(self.tasks, t["uid"]) if not d["done"])
+            if open_below:
+                self.confirm = {"kind": "complete", "href": t["href"], "summary": t["summary"],
+                                "count": open_below}
+                self.mode = "confirm"
+                return
+        self.send_toggle(t["href"], False)
+
+    def send_toggle(self, href, children):
+        self.pending_toggle.add(href)
+        self.submit("toggle", ["--href", href] + (["--children"] if children else []), ctx=href)
 
     def confirm_key(self, k):
+        c = self.confirm or {}
         if k in ("y", "Enter"):
-            t = self.current()
-            if t:
-                self.submit("delete", ["--href", t["href"]])
-            self.mode = "list"
-        elif k in ("n", "Esc"):
-            self.mode = "list"
+            if c.get("kind") == "complete":
+                self.send_toggle(c["href"], True)
+            elif c.get("href"):
+                self.submit("delete", ["--href", c["href"]] + (["--cascade"] if c["count"] else []))
+            self.mode, self.confirm = "list", None
+        elif k == "n":
+            if c.get("kind") == "complete":
+                self.send_toggle(c["href"], False)
+            self.mode, self.confirm = "list", None
+        elif k == "Esc":
+            self.mode, self.confirm = "list", None
 
     def form_key(self, k, code, text, mods):
         f = self.form
@@ -787,7 +843,16 @@ class Panel:
                 i = self.top + row - self.list_top_row
                 if row >= self.list_top_row and 0 <= i < n and i - self.top < self.list_rows():
                     self.sel = i
-                    if msg.get("button") == "right" or col < 4:
+                    r = self.current_row()
+                    # Row layout: "▸ [ ] ▮▮▮ " (10 cols), indent, fold marker.
+                    fold_col = 10 + 2 * r["depth"] if r else -1
+                    if r and r["has_children"] and fold_col <= col < fold_col + 2 and msg.get("button") != "right":
+                        uid = r["task"]["uid"]
+                        if uid in self.collapsed:
+                            self.collapsed.discard(uid)
+                        else:
+                            self.collapsed.add(uid)
+                    elif msg.get("button") == "right" or col < 6:
                         self.toggle()
                     elif msg.get("button") == "middle":
                         self.submit("list")
@@ -861,10 +926,20 @@ class Panel:
                 lines.append({"spans": [span(fit(b[0], w), b[1])]})
             self.list_top_row = len(lines)
             lines += self.render_list(w, now)
-            if self.mode == "confirm" and self.current():
+            if self.mode == "confirm" and self.confirm:
+                c = self.confirm
+                if c["kind"] == "complete":
+                    q = "Complete %d open subtask%s too? " % (c["count"], "" if c["count"] == 1 else "s")
+                    fg = "theme:accent"
+                elif c["count"]:
+                    q = "Delete “%s” + %d subtask%s? " % (c["summary"], c["count"], "" if c["count"] == 1 else "s")
+                    fg = "theme:error"
+                else:
+                    q = "Delete “%s”? " % c["summary"]
+                    fg = "theme:error"
                 lines = lines[: self.rows - 1]
                 lines.append({"spans": [
-                    span(fit("Delete “%s”? " % self.current()["summary"], w - 10), "theme:error", bold=True),
+                    span(fit(q, w - 10), fg, bold=True),
                     span("y", "theme:key", bold=True), span("/"), span("n", "theme:key", bold=True)]})
             elif self.rows >= 8:
                 t = self.current()
@@ -876,14 +951,21 @@ class Panel:
                     lines.append({})
                 lines.append({"spans": [span(fit(note, w), "theme:muted", italic=True)]} if note else {})
             if self.mode == "confirm":
-                bindings = [{"key": "y", "action": "delete", "primary": True},
-                            {"key": "n", "action": "keep", "primary": True}]
+                if (self.confirm or {}).get("kind") == "complete":
+                    bindings = [{"key": "y", "action": "complete all", "primary": True},
+                                {"key": "n", "action": "only this", "primary": True},
+                                {"key": "Esc", "action": "cancel"}]
+                else:
+                    bindings = [{"key": "y", "action": "delete", "primary": True},
+                                {"key": "n", "action": "keep", "primary": True}]
                 policy = {"capture": True, "keys": [], "paste": False, "mouse": False}
             else:
                 bindings = [
                     {"key": "Space", "action": "done", "primary": True},
                     {"key": "n", "action": "new", "primary": True},
+                    {"key": "s", "action": "subtask"},
                     {"key": "e", "action": "edit", "primary": True},
+                    {"key": "h/l", "action": "fold"},
                     {"key": "x", "action": "delete"},
                     {"key": "d", "action": "show done"},
                     {"key": "r", "action": "refresh"},
@@ -892,8 +974,8 @@ class Panel:
                 ]
                 policy = {"capture": False, "paste": False, "mouse": True, "keys": [
                     "j", "k", "Up", "Down", "g", "G", "Shift+G", "Home", "End", "PageUp",
-                    "PageDown", "Space", "Enter", "e", "n", "a", "x", "Delete", "d", "r",
-                    "D", "Shift+D"]}
+                    "PageDown", "Space", "Enter", "e", "n", "a", "s", "h", "l", "Left", "Right",
+                    "x", "Delete", "d", "r", "D", "Shift+D"]}
 
         frame = {"type": "frame", "title": TITLE, "counter": counter,
                  "lines": lines[: self.rows], "bindings": bindings, "input": policy}
@@ -902,7 +984,8 @@ class Panel:
         return frame
 
     def render_list(self, w, now):
-        vis = self.visible()
+        tree = self.rows_()
+        vis = [r["task"] for r in tree]
         rows = self.list_rows()
         if not vis:
             msg = ("No open tasks. n adds one." if self.synced else
@@ -917,6 +1000,7 @@ class Panel:
         out = []
         for i in range(self.top, min(len(vis), self.top + rows)):
             t = vis[i]
+            r = tree[i]
             selected = i == self.sel
             state = "done" if t["done"] else due_state(t, now)
             box = "[~]" if t["href"] in self.pending_toggle else ("[x]" if t["done"] else "[ ]")
@@ -927,15 +1011,21 @@ class Panel:
             due_fg = {"overdue": "theme:error", "today": "theme:accent",
                       "soon": "theme:warning"}.get(state, "theme:muted")
             rec = " ↻" if t["hasRecurrence"] else ""
-            title_w = max(4, w - 2 - 4 - 4 - (width(due) + 1 if due else 0))
+            indent = "  " * r["depth"]
+            fold = ("▸ " if r["collapsed"] else "▾ ") if r["has_children"] else "  "
+            count = " %d/%d" % (r["child_done"], r["child_count"]) if r["has_children"] else ""
+            title_w = max(4, w - 2 - 4 - 4 - width(indent) - 2 - width(count) - (width(due) + 1 if due else 0))
             title = pad(t["summary"] + rec, title_w)
             text_fg = "theme:muted" if t["done"] else "theme:text"
             spans = [
                 span("▸ " if selected else "  ", "theme:accent", bold=selected),
                 span(box + " ", "theme:success" if t["done"] else "theme:muted"),
                 span(bars + " ", "theme:muted" if t["done"] else bar_fg),
+                span(indent + fold, "theme:muted"),
                 span(title, text_fg, bold=selected, reversed=selected and self.focused),
             ]
+            if count:
+                spans.append(span(count, "theme:success" if r["child_done"] == r["child_count"] else "theme:muted"))
             if due:
                 spans.append(span(" " + due, "theme:muted" if t["done"] else due_fg,
                                   bold=(state == "overdue")))
@@ -946,7 +1036,10 @@ class Panel:
         f = self.form
         lw = 10
         fw = max(4, w - lw)
-        lines = [{"spans": [span("Edit task" if f["href"] else "New task", "theme:title", bold=True),
+        head = "Edit task" if f["href"] else ("New subtask" if f["parent_uid"] else "New task")
+        lines = [{"spans": [span(head, "theme:title", bold=True),
+                            span(fit("  of “%s”" % f["parent_summary"], max(0, w - width(head) - 10))
+                                 if f["parent_uid"] else "", "theme:muted"),
                             span("   saving…" if f["saving"] else "", "theme:muted")]}]
         cursor = None
         labels = ["Title", "Due", "Priority", "Notes"]

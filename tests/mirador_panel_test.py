@@ -196,7 +196,9 @@ def validate(f):
         assert set(c) <= {"column", "row", "visible"}
 
 
-class PanelTest(unittest.TestCase):
+class Harness(unittest.TestCase):
+    """setUp/start/calls helpers shared by the test classes."""
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.state = os.path.join(self.dir.name, "tasks.json")
@@ -229,6 +231,8 @@ class PanelTest(unittest.TestCase):
         with open(self.state) as f:
             return json.load(f)
 
+
+class PanelTest(Harness):
     def test_handshake_and_list(self):
         h = self.start()
         self.assertEqual(h.ready["protocol"], 1)
@@ -254,7 +258,7 @@ class PanelTest(unittest.TestCase):
         h = self.start()
         self.synced()
         h.key("j")
-        self.assertIn("▸ [ ] ▮▮  Submit", h.text())
+        self.assertIn("▸ [ ] ▮▮    Submit", h.text())  # 2-col fold gutter before titles
         h.key("Space", text=" ")
         h.drain(until=lambda f: f["counter"] == "3 open")
         self.assertIn(["--url", URL, "--user-entry",
@@ -387,6 +391,142 @@ class PanelTest(unittest.TestCase):
         self.host = None
         self.assertLess(time.monotonic() - t0, 0.3)
 
+
+
+TREE = [
+    task(10, "Set up radicale", uid="p", dueDate=TODAY.isoformat()),
+    task(11, "Add Docker config", uid="c1", parentUid="p", done=True),
+    task(12, "Start services", uid="c2", parentUid="p"),
+    task(13, "Pick a port", uid="g", parentUid="c2"),
+    task(14, "Unrelated", uid="u"),
+]
+
+
+class SubtaskTest(Harness):
+    def setUp(self):
+        super().setUp()
+        self.write(TREE)
+
+    def rows(self):
+        return [l for l in self.host.text().split("\n") if "[ ]" in l or "[x]" in l or "[~]" in l]
+
+    def test_tree_rendering(self):
+        h = self.start()
+        self.synced()
+        rows = self.rows()
+        self.assertEqual(len(rows), 4)  # done child hidden
+        self.assertRegex(rows[0], r"\[ \] +▾ Set up radicale +1/2")
+        self.assertRegex(rows[1], r"\[ \] +  ▾ Start services +0/1")
+        self.assertRegex(rows[2], r"\[ \] +      Pick a port")
+        self.assertIn("Unrelated", rows[3])
+        h.key("d")
+        self.assertTrue(any("Add Docker config" in r and "[x]" in r for r in self.rows()))
+
+    def test_fold_unfold_and_jump_to_parent(self):
+        h = self.start()
+        self.synced()
+        h.key("j")
+        h.key("j")  # Pick a port
+        self.assertIn("▸", self.rows()[2][:2])
+        h.key("h")  # leaf: jump to parent (Start services)
+        self.assertTrue(self.rows()[1].startswith("▸"))
+        h.key("h")  # fold Start services
+        self.assertEqual(len(self.rows()), 3)
+        self.assertRegex(self.rows()[1], r"  ▸ Start services")
+        h.key("Left")  # folded: jump to Set up radicale
+        self.assertTrue(self.rows()[0].startswith("▸"))
+        h.key("Right")  # not folded: nothing
+        self.assertEqual(len(self.rows()), 3)
+        h.key("j")
+        h.key("l")  # unfold Start services
+        self.assertEqual(len(self.rows()), 4)
+
+    def test_add_subtask(self):
+        h = self.start()
+        self.synced()
+        h.key("s")
+        self.assertIn("New subtask", h.text())
+        self.assertIn("of “Set up radicale”", h.text())
+        h.type("Open firewall")
+        h.key("Enter")
+        h.drain(until=lambda f: f["counter"] == "5 open")
+        create = [c for c in self.calls() if "create" in c][-1]
+        self.assertEqual(create[create.index("--parent") + 1], "p")
+        new = [t for t in self.read() if t["summary"] == "Open firewall"][0]
+        self.assertEqual(new["parentUid"], "p")
+        rows = self.rows()
+        i = [n for n, r in enumerate(rows) if "Open firewall" in r][0]
+        self.assertRegex(rows[i], r"\[ \] +  {2}Open firewall")
+
+    def test_complete_parent_asks(self):
+        h = self.start()
+        self.synced()
+        h.key("Space", text=" ")
+        self.assertIn("Complete 2 open subtasks too?", h.text())
+        h.key("Esc")
+        self.assertNotIn("Complete", h.text())
+        self.assertFalse(any("toggle" in c for c in self.calls()))
+        h.key("Space", text=" ")
+        h.key("y")
+        h.drain(until=lambda f: f["counter"] == "1 open")
+        tog = [c for c in self.calls() if "toggle" in c][-1]
+        self.assertIn("--children", tog)
+        self.assertTrue(all(t["done"] for t in self.read() if t["uid"] in ("p", "c2", "g")))
+
+    def test_complete_parent_only(self):
+        h = self.start()
+        self.synced()
+        h.key("Space", text=" ")
+        h.key("n")
+        h.drain(until=lambda f: f["counter"] == "3 open")
+        tog = [c for c in self.calls() if "toggle" in c][-1]
+        self.assertNotIn("--children", tog)
+        by = {t["uid"]: t for t in self.read()}
+        self.assertTrue(by["p"]["done"])
+        self.assertFalse(by["c2"]["done"])
+        # the done parent stays as context above its open subtask (done
+        # roots sort after open ones)
+        rows = self.rows()
+        i = [n for n, r in enumerate(rows) if "Set up radicale" in r][0]
+        self.assertRegex(rows[i], r"\[x\] +▾ Set up radicale")
+        self.assertIn("Start services", rows[i + 1])
+
+    def test_leaf_toggle_does_not_ask(self):
+        h = self.start()
+        self.synced()
+        h.key("G")  # Unrelated
+        h.key("Space", text=" ")
+        h.drain(until=lambda f: f["counter"] == "3 open")
+        self.assertNotIn("Complete", h.text())
+
+    def test_delete_parent_cascades(self):
+        h = self.start()
+        self.synced()
+        h.key("x")
+        self.assertIn("Delete “Set up radicale” + 3 subtasks?", h.text())
+        h.key("y")
+        h.drain(until=lambda f: f["counter"] == "1 open")
+        dele = [c for c in self.calls() if "delete" in c][-1]
+        self.assertIn("--cascade", dele)
+        self.assertEqual([t["uid"] for t in self.read()], ["u"])
+
+    def test_delete_leaf_no_cascade(self):
+        h = self.start()
+        self.synced()
+        h.key("G")
+        h.key("x")
+        self.assertIn("Delete “Unrelated”?", h.text())
+        h.key("y")
+        h.drain(until=lambda f: f["counter"] == "3 open")
+        self.assertNotIn("--cascade", [c for c in self.calls() if "delete" in c][-1])
+
+    def test_click_fold_marker(self):
+        h = self.start()
+        self.synced()
+        top = h.text().split("\n").index(self.rows()[0])
+        h.send({"type": "mouse", "kind": "down", "button": "left", "row": top, "column": 10})
+        h.drain()
+        self.assertEqual(len(self.rows()), 2)  # folded: parent + Unrelated
 
 
 def load_panel_module():
