@@ -1,7 +1,7 @@
 # Fresh-machine install checklist
 
 **Purpose:** Validate the README "Install on a new machine" steps on a second Omarchy box, verbatim, and record friction.
-**Plugin version under test:** \_\_\_ (`jq -r .version ~/.config/omarchy/plugins/jeridf.mailbox-tasks/manifest.json`)
+**Plugin version under test:** \_\_\_ (`jq -r .version ~/.config/omarchy/plugins/jeridf.caldav-tasks/manifest.json`)
 **Machine / Omarchy version:** \_\_\_ / \_\_\_ (`omarchy version`)
 **Date:** \_\_\_
 
@@ -34,13 +34,13 @@
 
 | Step | Command | Done | Friction |
 | --- | --- | --- | --- |
-| [ ] Add plugin | `omarchy plugin add git@github.com:francojc/omarchy-mailbox-tasks.git --section right` | | |
+| [ ] Add plugin | `omarchy plugin add git@github.com:francojc/omarchy-caldav-tasks.git --section right` | | |
 | [ ] Widget appears in bar (any icon state) | look at the bar | | |
-| [ ] Plugin directory and version | `ls ~/.config/omarchy/plugins/jeridf.mailbox-tasks` | | |
+| [ ] Plugin directory and version | `ls ~/.config/omarchy/plugins/jeridf.caldav-tasks` | | |
 
 ## 3. Doctor loop
 
-Run `~/.config/omarchy/plugins/jeridf.mailbox-tasks/scripts/mbx-tasks doctor` in a terminal. After each fix, run it again. Log the **first failing check** each time.
+Run `~/.config/omarchy/plugins/jeridf.caldav-tasks/scripts/caldav-tasks doctor` in a terminal. After each fix, run it again. Log the **first failing check** each time.
 
 | Run | First failing check (#) | Fix applied (README row or other) | Fix worked? | Friction |
 | --- | --- | --- | --- | --- |
@@ -58,7 +58,7 @@ Watch especially for:
 - [ ] #6 GPG key: import + trust by hand – were the README's two commands enough? Was `trust` actually required?
 - [ ] #7 decrypt: did pinentry prompt in the terminal? Which pinentry (`gpgconf --list-components`, `~/.gnupg/gpg-agent.conf`)?
 - [ ] #8 login: app password needed?
-- [ ] #9 collection: default `MzU` URL is account-specific – did it pass as-is? If not, did the printed `omarchy bar set` command work verbatim?
+- [ ] #9 collection: no default URL – did `doctor` flag the unset `collectionUrl`? If not, did the printed `omarchy bar set` command work verbatim?
 
 ## 4. Bar and panel (no shell restart first)
 
@@ -76,7 +76,7 @@ Watch especially for:
 | --- | --- | --- | --- |
 | [ ] `n`, title `ZZ install test`, due `mañana`, `Enter` | Task appears, due tomorrow | | |
 | [ ] Edit: add notes, priority, due `+3` | Changes saved | | |
-| [ ] Same task visible in Mailbox.org web UI | Matches | | |
+| [ ] Same task visible in Tasks.org (after sync) | Matches | | |
 | [ ] `Space` toggles done / not done | Both directions | | |
 | [ ] `x`, `y` deletes it | Gone here and in web UI | | |
 | [ ] Optional: `bash tests/live-crud.sh` | Passes | | |

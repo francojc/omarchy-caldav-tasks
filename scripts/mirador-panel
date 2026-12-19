@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Mirador external panel for Mailbox.org tasks (protocol v1).
+"""Mirador external panel for CalDAV tasks (protocol v1).
 
 Stdlib only. Speaks Mirador's JSON-lines panel protocol on stdin/stdout and
-does every CalDAV call through the `mbx-tasks` helper beside it, so this file
+does every CalDAV call through the `caldav-tasks` helper beside it, so this file
 holds no credentials and no network code.
 
   [[plugins]]
-  id = "mailbox"
+  id = "tasks"
   command = ["python3", "-I", "/path/to/scripts/mirador-panel"]
 
   [plugins.config]          # all optional
-  url = "https://dav.mailbox.org/caldav/MzU/"
-  user_entry = "MAILBOX/MAILBOX_USER"
-  pass_entry = "MAILBOX/MAILBOX_CALDAV_PASSWORD"
+  url = "https://radicale.example.ts.net/user/list/"   # required
+  user_entry = "SELFHOSTED/RADICALE_USER"
+  pass_entry = "SELFHOSTED/RADICALE_PASS"
   refresh_minutes = 15      # 0 = only on start and `r`
   show_completed = false
   watch = true              # tasks turning overdue / arriving from elsewhere
@@ -38,10 +38,10 @@ import time
 import unicodedata
 
 PROTOCOL = 1
-TITLE = "Mailbox Tasks"
+TITLE = "Tasks"
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Tests point this at a fake; normal use takes the helper beside this file.
-HELPER = os.environ.get("MIRADOR_MBX_HELPER") or os.path.join(HERE, "mbx-tasks")
+HELPER = os.environ.get("MIRADOR_TASKS_HELPER") or os.path.join(HERE, "caldav-tasks")
 HELPER_TIMEOUT = 60
 # The host wants a frame within 3 x refresh_ms of a key it hands us; 200 ms
 # gives 600 ms of slack while keeping ticks rare.
@@ -56,9 +56,9 @@ HREF = re.compile(r"^/[A-Za-z0-9._@%+/-]+\.ics$")
 
 ERROR_TEXT = {
     "auth": "Can't read the login from pass (GPG locked?). D unlocks in a terminal.",
-    "network": "Can't reach mailbox.org. r retries.",
+    "network": "Can't reach the task server. r retries.",
     "setup": "Task list not found. D runs the setup check.",
-    "server": "mailbox.org returned an error. r retries.",
+    "server": "The task server returned an error. r retries.",
 }
 
 
@@ -331,9 +331,9 @@ class Panel:
     def configure(self, cfg):
         cfg = cfg if isinstance(cfg, dict) else {}
         c = {
-            "url": "https://dav.mailbox.org/caldav/MzU/",
-            "user_entry": "MAILBOX/MAILBOX_USER",
-            "pass_entry": "MAILBOX/MAILBOX_CALDAV_PASSWORD",
+            "url": "",
+            "user_entry": "SELFHOSTED/RADICALE_USER",
+            "pass_entry": "SELFHOSTED/RADICALE_PASS",
             "refresh_minutes": 15,
             "show_completed": False,
             "watch": True,
@@ -798,7 +798,7 @@ class Panel:
         rows = self.list_rows()
         if not vis:
             msg = ("No open tasks. n adds one." if self.synced else
-                   ("" if self.error else "Fetching from mailbox.org…"))
+                   ("" if self.error else "Fetching tasks…"))
             return [{"spans": [span(fit(msg, w), "theme:muted")]}] if msg else []
         self.sel = max(0, min(self.sel, len(vis) - 1))
         if self.sel < self.top:

@@ -1,6 +1,6 @@
 # Development Project Progress
 
-**Project:** Mailbox.org Tasks (`jeridf.mailbox-tasks`)
+**Project:** CalDAV Tasks (`jeridf.caldav-tasks`)
 **Status:** Planning
 **Last Updated:** 2026-12-06
 
@@ -15,15 +15,15 @@
 ### Recent Accomplishments
 
 - v1.0.0 – bar widget, keyboard panel, CalDAV CRUD, ETag-safe writes, `pass` credentials, en/es – 2026-12-06
-- v1.1.0 – `mbx-tasks doctor`, in-panel setup checklist, `setup` error kind, install docs – 2026-12-06
+- v1.1.0 – `caldav-tasks doctor`, in-panel setup checklist, `setup` error kind, install docs – 2026-12-06
 - `scripts/release` and tagging workflow – 2026-12-06
-- Offline tests for `mbx-tasks` (`tests/ics_test.py`, 53 tests) and due/sort edge cases + due-input parity in `tests/model.test.mjs` – 2026-12-06
+- Offline tests for `caldav-tasks` (`tests/ics_test.py`, 53 tests) and due/sort edge cases + due-input parity in `tests/model.test.mjs` – 2026-12-06
 - Fresh-machine install checklist (`specs/install-checklist.md`) – 2026-12-06
 
 ### Active Work
 
 - [ ] Verify install on a second Omarchy machine using `specs/install-checklist.md` – target: TBD
-- [x] ~~Add offline tests for iCalendar helpers in `scripts/mbx-tasks`~~ – 2026-12-06
+- [x] ~~Add offline tests for iCalendar helpers in `scripts/caldav-tasks`~~ – 2026-12-06
 
 ## Milestone Tracking
 
@@ -35,7 +35,7 @@
 ### Upcoming Milestones
 
 - [ ] Fresh-machine install validated – Target: TBD
-- [x] ~~Offline test coverage for mbx-tasks helpers~~ – 2026-12-06
+- [x] ~~Offline test coverage for caldav-tasks helpers~~ – 2026-12-06
 - [ ] Decision on Phase 4 feature priorities – Target: TBD
 
 ### At-Risk Milestones
@@ -47,7 +47,7 @@
 ### Build Health
 
 - **Last Successful Build:** n/a (interpreted); last release `v1.1.1` (`f2f0298`)
-- **QML check:** `omarchy agent look plugin ~/.config/omarchy/plugins/jeridf.mailbox-tasks`
+- **QML check:** `omarchy agent look plugin ~/.config/omarchy/plugins/jeridf.caldav-tasks`
 
 ### Test Results
 
@@ -87,7 +87,7 @@
 
 ### Deferred or Cut
 
-- Subtasks: kept on the server, not shown – out of scope for now.
+- Subtasks: blocked on Mailbox.org (drops `RELATED-TO`); unblocked by the Radicale move – planned for v2.1.0.
 
 ## Technical Debt
 
@@ -110,13 +110,14 @@
 
 ### Recently Resolved
 
-- No offline tests for `scripts/mbx-tasks` parsing/editing – `tests/ics_test.py` – 2026-12-06
+- No offline tests for `scripts/caldav-tasks` parsing/editing – `tests/ics_test.py` – 2026-12-06
 
 ## Dependency Status
 
 ### External Dependencies
 
-- **Mailbox.org CalDAV:** working as of 2026-12-06
+- **Mailbox.org CalDAV:** retired 2026-12-19 (drops `RELATED-TO`); 11 open tasks copied to Radicale, list kept as archive
+- **Radicale CalDAV (CT 111, TSDProxy):** working as of 2026-12-19 – `doctor.sh` and `live-crud.sh` pass
 - **Omarchy shell plugin API (`schemaVersion: 1`):** working as of 2026-12-06
 - **Python stdlib (3.9+), `pass`, GnuPG:** no concerns
 
@@ -170,4 +171,6 @@
 |---------|------|-------------|
 | v1.0.0 | 2026-12-06 | Initial plugin: bar widget, panel, CalDAV CRUD, ETag-safe writes, en/es |
 | v1.1.0 | 2026-12-06 | `doctor`, setup checklist, `setup` error kind, install docs, release script |
-| v1.1.1 | 2026-12-06 | Offline `mbx-tasks` tests, due/sort edge tests, release runs both test files |
+| v1.1.1 | 2026-12-06 | Offline `caldav-tasks` tests, due/sort edge tests, release runs both test files |
+| v1.2.0 | 2026-12-10 | mirador tile (`scripts/mirador-panel`) |
+| v2.0.0 | 2026-12-19 | Renamed to `jeridf.caldav-tasks`; server-neutral; Radicale backend (BREAKING) |

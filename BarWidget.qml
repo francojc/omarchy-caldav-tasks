@@ -2,12 +2,12 @@ import QtQuick
 import qs.Commons
 import qs.Ui
 
-// Bar icon for Mailbox.org Tasks. The panel (Panel.qml) owns the data, the
+// Bar icon for CalDAV Tasks. The panel (Panel.qml) owns the data, the
 // CalDAV helper and the UI; this widget hosts it, shows a count, and answers
 // the bar's panel contract (open/close/opened, closeForPopoutSwitch).
 BarWidget {
   id: root
-  moduleName: "jeridf.mailbox-tasks"
+  moduleName: "jeridf.caldav-tasks"
 
   readonly property var panel: panelLoader.item
   readonly property bool opened: panel ? panel.opened === true : false
@@ -58,7 +58,7 @@ BarWidget {
   }
 
   ShellIpc {
-    target: "jeridf.mailbox-tasks"
+    target: "jeridf.caldav-tasks"
 
     function open(): void { root.open() }
     function close(): void { root.close() }

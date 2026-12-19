@@ -5,9 +5,9 @@
     "other": "%1 tareas pendientes"
   },
   "bar.tooltipOverdue": "%1 pendientes, %2 vencidas",
-  "bar.tooltipAuth": "No se pueden leer las credenciales de Mailbox.org desde pass",
+  "bar.tooltipAuth": "No se pueden leer las credenciales de CalDAV desde pass",
   "panel.title": "Tareas",
-  "panel.loading": "Sincronizando con mailbox.org…",
+  "panel.loading": "Sincronizando tareas…",
   "panel.summary": {
     "one": "%1 pendiente",
     "many": "%1 pendientes",
@@ -51,8 +51,8 @@
   "prio.high": "Alta",
   "prio.medium": "Media",
   "prio.low": "Baja",
-  "error.generic": "Algo falló al comunicarse con mailbox.org.",
-  "error.timeout": "mailbox.org tardó demasiado en responder.",
+  "error.generic": "Algo falló al comunicarse con el servidor de tareas.",
+  "error.timeout": "El servidor de tareas tardó demasiado en responder.",
   "setup.title": "Falta configuración",
   "setup.checking": "Comprobando la configuración…",
   "setup.useSuggested": "Usar esta lista",

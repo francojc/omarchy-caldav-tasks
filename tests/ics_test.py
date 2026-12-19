@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for the iCalendar helpers in scripts/mbx-tasks.
+"""Offline tests for the iCalendar helpers in scripts/caldav-tasks.
 
 python3 -I tests/ics_test.py
 
@@ -19,8 +19,8 @@ os.environ["TZ"] = "Europe/Berlin"
 time.tzset()
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-_loader = importlib.machinery.SourceFileLoader("mbx_tasks", str(ROOT / "scripts" / "mbx-tasks"))
-_spec = importlib.util.spec_from_loader("mbx_tasks", _loader)
+_loader = importlib.machinery.SourceFileLoader("caldav_tasks", str(ROOT / "scripts" / "caldav-tasks"))
+_spec = importlib.util.spec_from_loader("caldav_tasks", _loader)
 m = importlib.util.module_from_spec(_spec)
 _loader.exec_module(m)
 

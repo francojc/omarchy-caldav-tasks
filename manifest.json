@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "id": "jeridf.mailbox-tasks",
-  "name": "Mailbox.org Tasks",
+  "id": "jeridf.caldav-tasks",
+  "name": "CalDAV Tasks",
   "version": "1.2.0",
   "author": "jeridf",
   "license": "MIT",
-  "description": "Your Mailbox.org (CalDAV) tasks in the bar: see what's due, add, edit, complete and delete without leaving the desktop.",
+  "description": "Your CalDAV tasks (Radicale, Tasks.org, …) in the bar: see what's due, add, edit, complete and delete without leaving the desktop.",
   "kinds": [
     "bar-widget"
   ],
@@ -13,8 +13,8 @@
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Mailbox Tasks",
-    "description": "Mailbox.org tasks: list, add, edit, complete, delete",
+    "displayName": "CalDAV Tasks",
+    "description": "CalDAV tasks: list, add, edit, complete, delete",
     "category": "Productivity",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -39,7 +39,7 @@
         "max": 1440,
         "step": 5,
         "defaultValue": 15,
-        "description": "How often the bar count re-syncs with mailbox.org. 0 turns background refresh off; the panel still syncs when opened."
+        "description": "How often the bar count re-syncs with the server. 0 turns background refresh off; the panel still syncs when opened."
       },
       {
         "key": "showCompleted",
@@ -51,19 +51,19 @@
         "key": "collectionUrl",
         "type": "string",
         "label": "CalDAV task collection URL",
-        "defaultValue": "https://dav.mailbox.org/caldav/MzU/"
+        "defaultValue": ""
       },
       {
         "key": "userPassEntry",
         "type": "string",
         "label": "pass entry for the username",
-        "defaultValue": "MAILBOX/MAILBOX_USER"
+        "defaultValue": "SELFHOSTED/RADICALE_USER"
       },
       {
         "key": "passwordPassEntry",
         "type": "string",
         "label": "pass entry for the CalDAV password",
-        "defaultValue": "MAILBOX/MAILBOX_CALDAV_PASSWORD"
+        "defaultValue": "SELFHOSTED/RADICALE_PASS"
       }
     ]
   }

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.0.0 – 2026-12-19
+
+### Changed (BREAKING)
+
+- Renamed to **CalDAV Tasks**: plugin id `jeridf.mailbox-tasks` → `jeridf.caldav-tasks`, repo `omarchy-mailbox-tasks` → `omarchy-caldav-tasks`, helper `scripts/mbx-tasks` → `scripts/caldav-tasks`. It installs as a new plugin; see *Upgrading from 1.x* in the README for the steps (bar entry, IPC target, mirador config).
+- No default `collectionUrl` (it was a Mailbox.org URL). Unset, the helper returns a `setup` error and `doctor` says what to set.
+- Default `pass` entries are now `SELFHOSTED/RADICALE_USER` / `SELFHOSTED/RADICALE_PASS`.
+- mirador: `url` in `[plugins.config]` is required; suggested plugin id `tasks`; the test helper's env var is `MIRADOR_TASKS_HELPER`.
+
+### Why
+
+Mailbox.org (Open-Xchange) rewrites every task from its own model and drops `RELATED-TO`, so subtasks made in Tasks.org come apart. Self-hosted Radicale keeps them. This release is server-neutral groundwork; subtask display follows in 2.1.0.
+
+### Changed
+
+- `doctor` wording and fixes no longer mention Mailbox.org. The `/caldav/` fallback in collection discovery is gone (the parent-path search covers Radicale's `/<user>/<list>/`).
+- `tests/doctor.sh` and `tests/live-crud.sh` take `TASKS_URL`; the mirador fake helper is `tests/fake-caldav-tasks`.
+
 ## 1.2.0 – 2026-12-10
 
 ### Added

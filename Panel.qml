@@ -6,9 +6,9 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// Mailbox.org Tasks: list, add, edit, complete and delete VTODOs in a
+// CalDAV Tasks: list, add, edit, complete and delete VTODOs in a
 // CalDAV collection. All network and credential work happens in
-// scripts/mbx-tasks, one process at a time, with argv only (no shell).
+// scripts/caldav-tasks, one process at a time, with argv only (no shell).
 //
 // Keys (list): j/k or arrows move, Space toggles done, Enter or e edits,
 // n or a adds, x or Delete deletes (then y/Enter to confirm), d shows or
@@ -17,8 +17,8 @@ import "Model.js" as Model
 // Ctrl+Enter saves from the notes, Esc cancels.
 Panel {
   id: root
-  moduleName: "jeridf.mailbox-tasks"
-  ipcTarget: "jeridf.mailbox-tasks"
+  moduleName: "jeridf.caldav-tasks"
+  ipcTarget: "jeridf.caldav-tasks"
   manageIpc: false
 
   property var anchorItem: null
@@ -26,9 +26,9 @@ Panel {
   readonly property var barIdentity: hostWidget || root
 
   // ---- settings (shell.json inline entry) ---------------------------------
-  readonly property string collectionUrl: String(setting("collectionUrl", "https://dav.mailbox.org/caldav/MzU/"))
-  readonly property string userEntry: String(setting("userPassEntry", "MAILBOX/MAILBOX_USER"))
-  readonly property string passEntry: String(setting("passwordPassEntry", "MAILBOX/MAILBOX_CALDAV_PASSWORD"))
+  readonly property string collectionUrl: String(setting("collectionUrl", ""))
+  readonly property string userEntry: String(setting("userPassEntry", "SELFHOSTED/RADICALE_USER"))
+  readonly property string passEntry: String(setting("passwordPassEntry", "SELFHOSTED/RADICALE_PASS"))
   // Background refresh for the bar count. 0 turns it off; the panel still
   // syncs whenever it opens.
   readonly property int refreshMinutes: Math.max(0, Math.min(1440, Number(setting("refreshMinutes", 15)) || 0))
@@ -44,7 +44,7 @@ Panel {
   property string errorKind: ""
   property date now: new Date()
 
-  // ---- setup check (mbx-tasks doctor) -------------------------------------
+  // ---- setup check (caldav-tasks doctor) ----------------------------------
   // Runs when a sync fails for a reason the environment could explain, and
   // turns the panel into a checklist of what's missing and how to fix it.
   property var doctorReport: null
@@ -82,7 +82,7 @@ Panel {
   readonly property int maxRows: 9
 
   readonly property string helperPath: {
-    var url = String(Qt.resolvedUrl("scripts/mbx-tasks"))
+    var url = String(Qt.resolvedUrl("scripts/caldav-tasks"))
     var raw = url.replace(/^file:\/\//, "")
     try { return decodeURIComponent(raw) } catch (e) { return raw }
   }
@@ -216,7 +216,7 @@ Panel {
       }
     }
     stderr: SplitParser {
-      onRead: function(line) { console.warn("mailbox-tasks doctor:", line) }
+      onRead: function(line) { console.warn("caldav-tasks doctor:", line) }
     }
   }
 
@@ -227,7 +227,7 @@ Panel {
       onStreamFinished: root.finish(text)
     }
     stderr: SplitParser {
-      onRead: function(line) { console.warn("mailbox-tasks:", line) }
+      onRead: function(line) { console.warn("caldav-tasks:", line) }
     }
   }
 

@@ -97,7 +97,7 @@ const dueCases = [
   "+1000", "-1", "+3w", "+", "yesterday", "2026-02-29", "2026-13-01", "2026-00-10", "2026-12-00",
   "2026-12-31 24:00", "2026-12-31 10:60", "2026-12-31 10:5", "2026-12-31  10:00", "26-12-31", "2026/12/31",
 ]
-const helper = fileURLToPath(new URL("../scripts/mbx-tasks", import.meta.url))
+const helper = fileURLToPath(new URL("../scripts/caldav-tasks", import.meta.url))
 const py = spawnSync("python3", ["-I", "-c", `
 import importlib.machinery as im, importlib.util as iu, json, sys
 l = im.SourceFileLoader("m", sys.argv[1]); s = iu.spec_from_loader("m", l); m = iu.module_from_spec(s); l.exec_module(m)
@@ -140,13 +140,13 @@ assert.equal(d.checks[0].status, "fail")
 assert.equal(d.checks[0].label, "<b>x</b>")
 assert.equal(d.checks[0].fix.length, 400)
 assert.equal(d.suggestedUrl, "")
-assert.equal(M.parseDoctor(JSON.stringify({ ok: false, checks: [], suggestedUrl: "https://dav.mailbox.org/caldav/MzU/" })).suggestedUrl, "https://dav.mailbox.org/caldav/MzU/")
+assert.equal(M.parseDoctor(JSON.stringify({ ok: false, checks: [], suggestedUrl: "https://radicale.example.ts.net/u/tasks/" })).suggestedUrl, "https://radicale.example.ts.net/u/tasks/")
 assert.ok(M.needsDoctor("auth") && M.needsDoctor("setup") && M.needsDoctor("network"))
 assert.ok(!M.needsDoctor("conflict") && !M.needsDoctor("input"))
 
 // terminal command: quoted, and refused for unsafe settings
-assert.equal(M.doctorCommand("/home/a b/x", "https://dav.mailbox.org/caldav/MzU/", "MAILBOX/U", "MAILBOX/P"),
-  "python3 -I '/home/a b/x' --url 'https://dav.mailbox.org/caldav/MzU/' --user-entry 'MAILBOX/U' --pass-entry 'MAILBOX/P' doctor")
+assert.equal(M.doctorCommand("/home/a b/x", "https://radicale.example.ts.net/u/tasks/", "SELFHOSTED/U", "SELFHOSTED/P"),
+  "python3 -I '/home/a b/x' --url 'https://radicale.example.ts.net/u/tasks/' --user-entry 'SELFHOSTED/U' --pass-entry 'SELFHOSTED/P' doctor")
 assert.equal(M.doctorCommand("/x", "https://e.com/'; rm -rf ~; '", "U", "P"), null)
 assert.equal(M.doctorCommand("/x", "https://e.com/a/", "U$(id)", "P"), null)
 assert.equal(M.doctorCommand("/x", "https://e.com/a/", "../../etc", "P"), null)

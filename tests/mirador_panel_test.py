@@ -4,7 +4,7 @@
 python3 -I tests/mirador_panel_test.py
 
 Drives the panel over its stdin/stdout exactly as Mirador would, with
-tests/fake-mbx-tasks standing in for the CalDAV helper. No network, no pass.
+tests/fake-caldav-tasks standing in for the CalDAV helper. No network, no pass.
 Checks every frame against the protocol v1 rules the host enforces.
 """
 import datetime as dt
@@ -26,7 +26,8 @@ time.tzset()
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PANEL = ROOT / "scripts" / "mirador-panel"
-FAKE = ROOT / "tests" / "fake-mbx-tasks"
+FAKE = ROOT / "tests" / "fake-caldav-tasks"
+URL = "https://radicale.example.ts.net/u/tasks/"
 
 # From docs/plugin-protocol.md and src/plugin/mod.rs (host_owned_chord).
 HOST_OWNED = {"q", "?", "w", "m", "t", "Tab", "BackTab"} | {str(i) for i in range(1, 10)}
@@ -66,11 +67,11 @@ class Host:
     """Just enough of Mirador to talk to the panel."""
 
     def __init__(self, state, fail=None, config=None):
-        env = dict(os.environ, MIRADOR_PLUGIN_PROTOCOL="1", MIRADOR_MBX_HELPER=str(FAKE),
-                   FAKE_MBX_STATE=state)
-        env.pop("FAKE_MBX_FAIL", None)
+        env = dict(os.environ, MIRADOR_PLUGIN_PROTOCOL="1", MIRADOR_TASKS_HELPER=str(FAKE),
+                   FAKE_TASKS_STATE=state)
+        env.pop("FAKE_TASKS_FAIL", None)
         if fail:
-            env["FAKE_MBX_FAIL"] = fail
+            env["FAKE_TASKS_FAIL"] = fail
         self.p = subprocess.Popen([sys.executable, "-I", str(PANEL)], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                                   text=True, encoding="utf-8")
@@ -80,8 +81,8 @@ class Host:
         self.revision = 0
         self.watch = []
         t0 = time.monotonic()
-        self.send({"type": "hello", "protocol": 1, "host_version": "1.22.5", "plugin": "mailbox",
-                   "config": config or {}, "cwd": "/"})
+        self.send({"type": "hello", "protocol": 1, "host_version": "1.22.5", "plugin": "tasks",
+                   "config": {"url": URL} if config is None else config, "cwd": "/"})
         ready = self.next()
         assert ready["type"] == "ready", ready
         assert time.monotonic() - t0 < 5, "ready took too long"
@@ -256,8 +257,8 @@ class PanelTest(unittest.TestCase):
         self.assertIn("▸ [ ] ▮▮  Submit", h.text())
         h.key("Space", text=" ")
         h.drain(until=lambda f: f["counter"] == "3 open")
-        self.assertIn(["--url", "https://dav.mailbox.org/caldav/MzU/", "--user-entry",
-                       "MAILBOX/MAILBOX_USER", "--pass-entry", "MAILBOX/MAILBOX_CALDAV_PASSWORD",
+        self.assertIn(["--url", URL, "--user-entry",
+                       "SELFHOSTED/RADICALE_USER", "--pass-entry", "SELFHOSTED/RADICALE_PASS",
                        "toggle", "--href", "/caldav/MzU/t2.ics"], self.calls())
         h.key("d")
         self.assertIn("Old thing", h.text())
@@ -357,7 +358,7 @@ class PanelTest(unittest.TestCase):
         self.synced()
         self.assertIn("Ignored unsafe config: url, user_entry", h.text())
         first = self.calls()[0]
-        self.assertEqual(first[first.index("--url") + 1], "https://dav.mailbox.org/caldav/MzU/")
+        self.assertEqual(first[first.index("--url") + 1], "")  # unsafe value refused; no default server
 
     def test_tiny_and_wide_tiles(self):
         h = self.start()

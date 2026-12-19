@@ -1,6 +1,6 @@
 .pragma library
 
-// Pure helpers for the Mailbox.org Tasks plugin. No Qt types, so the tests
+// Pure helpers for the CalDAV Tasks plugin. No Qt types, so the tests
 // in tests/model.test.mjs can load this file under node.
 
 var MAX_TASKS = 1000
@@ -161,7 +161,7 @@ function parseResult(text) {
   return out
 }
 
-// Output of `mbx-tasks doctor --json`, typed and bounded for display.
+// Output of `caldav-tasks doctor --json`, typed and bounded for display.
 function parseDoctor(text) {
   var out = { ok: false, checks: [], suggestedUrl: "" }
   var data

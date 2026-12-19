@@ -1,6 +1,6 @@
 # Development Project Planning
 
-**Project:** Mailbox.org Tasks (`jeridf.mailbox-tasks`)
+**Project:** CalDAV Tasks (`jeridf.caldav-tasks`)
 **Status:** Planning
 **Created:** 2026-12-06
 **Last Updated:** 2026-12-06
@@ -11,12 +11,12 @@
 
 - **Application Type:** Omarchy shell plugin (bar widget + keyboard-driven panel) with a CLI helper
 - **Target Platform:** Linux, Omarchy desktop (Hyprland + Quickshell)
-- **Primary Language:** QML/JavaScript (UI), Python 3.9+ stdlib-only (CalDAV helper `scripts/mbx-tasks`)
+- **Primary Language:** QML/JavaScript (UI), Python 3.9+ stdlib-only (CalDAV helper `scripts/caldav-tasks`)
 - **Key Libraries/Frameworks:** Quickshell/Qt Quick (via Omarchy shell), `pass` + GnuPG for credentials; no third-party Python packages
 
 ### Problem Statement
 
-- Mailbox.org tasks (CalDAV VTODO) are only reachable through the web UI or a full calendar/task client.
+- CalDAV tasks (VTODO) are only reachable through a phone app, a web UI, or a full calendar/task client. (Until 2.0.0 the target was Mailbox.org, which drops subtask links; the backend moved to self-hosted Radicale.)
 - Jerid wants to see what's due and add/edit/complete tasks from the bar, keyboard-first, without leaving the desktop.
 - Existing options (vdirsyncer + todoman, Thunderbird, web UI) are either too heavy or not integrated into the Omarchy bar.
 
@@ -24,7 +24,7 @@
 
 #### Goals
 
-- [x] List, add, edit, complete, delete Mailbox.org tasks over CalDAV (v1.0.0)
+- [x] List, add, edit, complete, delete CalDAV tasks (v1.0.0, Mailbox.org; server-neutral since v2.0.0)
 - [x] Safe writes: ETag `If-Match`, only touched properties change, VALARMs and unknown props survive
 - [x] Self-diagnosing setup on a new machine (`doctor`, in-panel checklist) (v1.1.0)
 - [ ] Keep the plugin installable and working on a fresh Omarchy machine with one `omarchy plugin add` + `doctor`
@@ -32,7 +32,7 @@
 
 #### Non-Goals
 
-- Not a general CalDAV client – Mailbox.org Tasks is the target; other servers may work but aren't tested.
+- Not a general CalDAV client – Radicale + Tasks.org is the tested pair; other servers that store VTODOs as written should work.
 - No full recurrence engine (RRULE rollover), subtask trees, or category management unless explicitly prioritized.
 - No secrets in the plugin, settings, or argv – credentials stay in `pass`.
 - No calendar events (VEVENT).
@@ -42,13 +42,13 @@
 ### High-Level Architecture
 
 - **Pattern:** QML front end shelling out (argv-only, no shell) to a stateless Python CLI that prints JSON.
-- **Data Flow:** Panel → `mbx-tasks <cmd>` → `pass` (creds) → HTTPS CalDAV (REPORT/PUT/DELETE) → JSON task list → `Model.js` validation/bounding → plain-text rendering.
-- **Key Components:** `BarWidget.qml` (icon, count, IPC), `Panel.qml` (list/form/checklist UI), `Model.js` (validation, sorting, due logic), `scripts/mbx-tasks` (CalDAV + iCalendar + `doctor`), `i18n/` (en, es).
+- **Data Flow:** Panel → `caldav-tasks <cmd>` → `pass` (creds) → HTTPS CalDAV (REPORT/PUT/DELETE) → JSON task list → `Model.js` validation/bounding → plain-text rendering.
+- **Key Components:** `BarWidget.qml` (icon, count, IPC), `Panel.qml` (list/form/checklist UI), `Model.js` (validation, sorting, due logic), `scripts/caldav-tasks` (CalDAV + iCalendar + `doctor`), `i18n/` (en, es).
 
 ### External Dependencies
 
-- **APIs and Services:** Mailbox.org CalDAV (`https://dav.mailbox.org/caldav/...`)
-- **Data Sources:** `pass` entries `MAILBOX/MAILBOX_USER`, `MAILBOX/MAILBOX_CALDAV_PASSWORD` (shared with vdirsyncer)
+- **APIs and Services:** Radicale CalDAV on CT 111 behind TSDProxy (`https://radicale.gerbil-matrix.ts.net/<user>/<list>/`), tailnet only
+- **Data Sources:** `pass` entries `SELFHOSTED/RADICALE_USER`, `SELFHOSTED/RADICALE_PASS`
 - **Build Tools:** None (interpreted). `jq`, `git`, `gh` used by `scripts/release`; `node` for offline tests.
 
 ### Technical Constraints
@@ -70,7 +70,7 @@ Phases 1–2 are done (v1.0.0, v1.1.0 on 2026-12-06). The plan below covers main
 
 ### Phase 2: Setup and Robustness (done – v1.1.0)
 
-- [x] `mbx-tasks doctor` with ordered checks and specific fixes
+- [x] `caldav-tasks doctor` with ordered checks and specific fixes
 - [x] In-panel setup checklist, `setup` error kind
 - [x] Release script and tagging workflow
 
@@ -78,7 +78,7 @@ Phases 1–2 are done (v1.0.0, v1.1.0 on 2026-12-06). The plan below covers main
 
 - [ ] Fresh-machine install test (second Omarchy box) following README verbatim – checklist in `specs/install-checklist.md`
 - [x] Extend `tests/model.test.mjs` coverage for due parsing edge cases (timezones, all-day, `mañana`, `+N`)
-- [x] Offline tests for `mbx-tasks` iCalendar helpers (fold/unfold, escape, `edit_vtodo` preserving VALARM)
+- [x] Offline tests for `caldav-tasks` iCalendar helpers (fold/unfold, escape, `edit_vtodo` preserving VALARM)
 - [x] Decide whether `tests/doctor.sh` should be part of `scripts/release` – no (needs `pass`/GPG/network)
 
 ### Phase 4: Candidate Features (prioritize before starting)
@@ -94,13 +94,13 @@ Phases 1–2 are done (v1.0.0, v1.1.0 on 2026-12-06). The plan below covers main
 
 ### Development Environment
 
-- Omarchy shell running locally; plugin lives in `~/.config/omarchy/plugins/jeridf.mailbox-tasks`
+- Omarchy shell running locally; plugin lives in `~/.config/omarchy/plugins/jeridf.caldav-tasks`
 - Python 3.9+, Node (for `tests/model.test.mjs`), `pass`, GnuPG, `jq`, `gh`
 - `omarchy agent look plugin <path>` to render the widget and surface QML errors
 
 ### Infrastructure
 
-- Hosting: private GitHub repo `francojc/omarchy-mailbox-tasks`
+- Hosting: private GitHub repo `francojc/omarchy-caldav-tasks`
 - CI: none – `scripts/release` runs offline tests locally before tagging
 - Distribution: `omarchy plugin add` / `omarchy plugin update`
 
@@ -113,7 +113,7 @@ Phases 1–2 are done (v1.0.0, v1.1.0 on 2026-12-06). The plan below covers main
 
 ### Technical Risks
 
-- **Mailbox.org CalDAV behavior changes** (URL layout, auth, app passwords with 2FA) – mitigated by `doctor` listing collections and explaining auth failures.
+- **CalDAV server behavior changes** (URL layout, auth, TSDProxy/Tailscale reachability) – mitigated by `doctor` listing collections and explaining auth failures.
 - **Omarchy shell/plugin API changes** break `BarWidget.qml`/`Panel.qml` – mitigate by checking `omarchy agent look plugin` after Omarchy updates.
 - **Data loss on edit** (dropping unknown properties, clobbering remote edits) – mitigated by ETags and property-level edits; keep regression tests for `edit_vtodo`.
 - **GPG lock hangs the shell** – mitigated by closed stdin in background runs; keep this invariant in reviews.
@@ -127,7 +127,7 @@ Phases 1–2 are done (v1.0.0, v1.1.0 on 2026-12-06). The plan below covers main
 
 ### Functional Criteria
 
-- [x] Core CRUD works against Mailbox.org (`tests/live-crud.sh`)
+- [x] Core CRUD works against Mailbox.org (v1) and Radicale (v2) (`tests/live-crud.sh`)
 - [x] Setup failures are diagnosed with an actionable fix
 - [ ] Fresh-machine install verified end to end
 

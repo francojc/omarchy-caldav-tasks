@@ -4,9 +4,9 @@
     "other": "%1 open tasks"
   },
   "bar.tooltipOverdue": "%1 open, %2 overdue",
-  "bar.tooltipAuth": "Can't read Mailbox.org credentials from pass",
+  "bar.tooltipAuth": "Can't read the CalDAV credentials from pass",
   "panel.title": "Tasks",
-  "panel.loading": "Syncing with mailbox.org…",
+  "panel.loading": "Syncing tasks…",
   "panel.summary": {
     "one": "%1 open",
     "other": "%1 open"
@@ -48,8 +48,8 @@
   "prio.high": "High",
   "prio.medium": "Medium",
   "prio.low": "Low",
-  "error.generic": "Something went wrong talking to mailbox.org.",
-  "error.timeout": "mailbox.org took too long to answer.",
+  "error.generic": "Something went wrong talking to the task server.",
+  "error.timeout": "The task server took too long to answer.",
   "setup.title": "Setup needed",
   "setup.checking": "Checking setup…",
   "setup.useSuggested": "Use this list",

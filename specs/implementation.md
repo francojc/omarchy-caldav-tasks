@@ -1,6 +1,6 @@
 # Development Implementation Details
 
-**Project:** Mailbox.org Tasks (`jeridf.mailbox-tasks`)
+**Project:** CalDAV Tasks (`jeridf.caldav-tasks`)
 **Status:** Planning
 **Last Updated:** 2026-12-06
 
@@ -16,7 +16,7 @@
 ### Component Overview
 
 ```
-jeridf.mailbox-tasks/
+jeridf.caldav-tasks/
 ├── manifest.json       # Plugin id, version, bar-widget entry point, settings schema
 ├── BarWidget.qml       # Bar icon + count, click handlers, IPC target
 ├── Panel.qml           # Keyboard panel: list, form, delete confirm, setup checklist
@@ -24,11 +24,11 @@ jeridf.mailbox-tasks/
 ├── PlainText.qml       # Plain-text label (no rich text from server data)
 ├── i18n/               # en.json, es.json
 ├── scripts/
-│   ├── mbx-tasks       # CalDAV + iCalendar client, `doctor`
+│   ├── caldav-tasks       # CalDAV + iCalendar client, `doctor`
 │   └── release         # Bump, test, commit, tag, (push + gh release)
 ├── tests/
 │   ├── model.test.mjs  # Offline Model.js tests + due-input parity with the helper
-│   ├── ics_test.py     # Offline mbx-tasks tests (iCalendar, edits, conditional writes)
+│   ├── ics_test.py     # Offline caldav-tasks tests (iCalendar, edits, conditional writes)
 │   ├── doctor.sh       # Read-only doctor run + faked failures
 │   └── live-crud.sh    # Creates/deletes a "ZZ plugin test" task on the server
 ├── specs/              # Planning and tracking (this folder)
@@ -38,7 +38,7 @@ jeridf.mailbox-tasks/
 
 ### Key Modules
 
-1. **`scripts/mbx-tasks`**
+1. **`scripts/caldav-tasks`**
    - **Purpose:** All network and iCalendar work; credentials from `pass`
    - **Public Interface:** subcommands `list`, `create`, `update --href`, `toggle --href`, `delete --href`, `doctor [--json]` (fields: `--summary`, `--description`, `--due`, `--priority`); every write returns the fresh task list as JSON
    - **Internals:** `unfold`/`fold`, `split_prop`, `escape`/`unescape`, `parse_ical_date`, `parse_due_input`, `task_from_ics`, `edit_vtodo`, `list_tasks`, `put` (If-Match / If-None-Match), `propfind_collections`, `doctor`
@@ -47,7 +47,7 @@ jeridf.mailbox-tasks/
 2. **`Panel.qml` + `Model.js`**
    - **Purpose:** UI state machine (list / form / confirm / checklist), keyboard handling, running the helper via argv
    - **Public Interface:** IPC `toggle|open|close|refresh|add` (through `BarWidget.qml`)
-   - **Dependencies:** Omarchy shell APIs, `mbx-tasks`
+   - **Dependencies:** Omarchy shell APIs, `caldav-tasks`
 
 3. **`BarWidget.qml`**
    - **Purpose:** Icon state (normal / overdue / unreachable / credentials locked), badge count, background refresh timer
@@ -67,20 +67,20 @@ jeridf.mailbox-tasks/
 - **Language Runtime:** System Python 3.9+, Node for tests
 - **Package Manager:** None (no third-party deps)
 - **Environment Management:** None; plugin lives in-place under `~/.config/omarchy/plugins/`
-- **Local Services:** None; live tests hit Mailbox.org
+- **Local Services:** None; live tests hit the configured Radicale list (`TASKS_URL`)
 
 ### Build and Run
 
 ```bash
 # Check QML without touching the running bar
-omarchy agent look plugin ~/.config/omarchy/plugins/jeridf.mailbox-tasks
+omarchy agent look plugin ~/.config/omarchy/plugins/jeridf.caldav-tasks
 
 # Reload after IPC or some Panel.qml changes
 omarchy restart shell
 
 # Exercise the helper directly
-scripts/mbx-tasks list
-scripts/mbx-tasks doctor
+scripts/caldav-tasks list
+scripts/caldav-tasks doctor
 ```
 
 ### Code Standards
@@ -94,7 +94,7 @@ scripts/mbx-tasks doctor
 
 ### Test Levels
 
-- **Unit (offline):** `tests/model.test.mjs` for Model.js; `tests/ics_test.py` loads `scripts/mbx-tasks` via `SourceFileLoader`, pins `TZ=Europe/Berlin`, and fakes `fetch`/`put` to exercise update/toggle/create offline
+- **Unit (offline):** `tests/model.test.mjs` for Model.js; `tests/ics_test.py` loads `scripts/caldav-tasks` via `SourceFileLoader`, pins `TZ=Europe/Berlin`, and fakes `fetch`/`put` to exercise update/toggle/create offline
 - **Parity:** `model.test.mjs` runs each due-input case through `parse_due_input` (python3) and asserts `dueInputValid` agrees; skipped if python3 is missing
 - **Setup:** `tests/doctor.sh` – read-only, happy path + faked failures
 - **Live:** `tests/live-crud.sh` – real server round trip
@@ -122,7 +122,7 @@ bash tests/live-crud.sh     # touches the server
 
 ### Target Environment
 
-- **Platform:** Omarchy desktop, installed via `omarchy plugin add git@github.com:francojc/omarchy-mailbox-tasks.git --section right`
+- **Platform:** Omarchy desktop, installed via `omarchy plugin add git@github.com:francojc/omarchy-caldav-tasks.git --section right`
 - **Configuration:** widget entry in `shell.json` (see README settings table); secrets in `pass`
 
 ### CI/CD Pipeline
@@ -146,7 +146,7 @@ bash tests/live-crud.sh     # touches the server
 
 ### Health Checks
 
-- `scripts/mbx-tasks doctor` – Python, `pass`, GnuPG, store, entries, GPG key, decrypt, login, collection (stops at first failure)
+- `scripts/caldav-tasks doctor` – Python, `pass`, GnuPG, store, entries, GPG key, decrypt, login, collection (stops at first failure)
 
 ## Security Considerations
 

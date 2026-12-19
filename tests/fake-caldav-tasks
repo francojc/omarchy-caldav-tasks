@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Stand-in for scripts/mbx-tasks in the mirador-panel tests.
+"""Stand-in for scripts/caldav-tasks in the mirador-panel tests.
 
-Keeps tasks in the JSON file named by $FAKE_MBX_STATE and answers the same
-subcommands with the same JSON shapes. $FAKE_MBX_FAIL=<kind> makes every call
-fail with that error kind. Every call is appended to $FAKE_MBX_STATE.log.
+Keeps tasks in the JSON file named by $FAKE_TASKS_STATE and answers the same
+subcommands with the same JSON shapes. $FAKE_TASKS_FAIL=<kind> makes every call
+fail with that error kind. Every call is appended to $FAKE_TASKS_STATE.log.
 """
 import argparse
 import datetime as dt
@@ -12,12 +12,12 @@ import os
 import sys
 import uuid
 
-state = os.environ["FAKE_MBX_STATE"]
+state = os.environ["FAKE_TASKS_STATE"]
 with open(state + ".log", "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
 
-if os.environ.get("FAKE_MBX_FAIL"):
-    print(json.dumps({"ok": False, "kind": os.environ["FAKE_MBX_FAIL"], "error": "fake failure"}))
+if os.environ.get("FAKE_TASKS_FAIL"):
+    print(json.dumps({"ok": False, "kind": os.environ["FAKE_TASKS_FAIL"], "error": "fake failure"}))
     sys.exit(1)
 
 ap = argparse.ArgumentParser()

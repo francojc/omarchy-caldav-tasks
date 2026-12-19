@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CalDAV VTODO helper for the jeridf.mailbox-tasks Omarchy plugin.
+"""CalDAV VTODO helper for the jeridf.caldav-tasks Omarchy plugin.
 
 Stdlib only. Credentials come from `pass` entries (never argv, never disk).
 Every command prints one JSON object on stdout:
@@ -12,12 +12,12 @@ Without --json, doctor prints a human checklist and lets a terminal pinentry
 ask for the GPG passphrase. Exit status is 0 only when every check passes.
 
 Usage:
-  mbx-tasks [--url URL] [--user-entry E] [--pass-entry E] list
-  mbx-tasks ... create  --summary S [--description D] [--due DUE] [--priority N]
-  mbx-tasks ... update  --href H [--summary S] [--description D] [--due DUE] [--priority N]
-  mbx-tasks ... toggle  --href H
-  mbx-tasks ... delete  --href H
-  mbx-tasks ... doctor  [--json]      check the environment, print fixes
+  caldav-tasks [--url URL] [--user-entry E] [--pass-entry E] list
+  caldav-tasks ... create  --summary S [--description D] [--due DUE] [--priority N]
+  caldav-tasks ... update  --href H [--summary S] [--description D] [--due DUE] [--priority N]
+  caldav-tasks ... toggle  --href H
+  caldav-tasks ... delete  --href H
+  caldav-tasks ... doctor  [--json]      check the environment, print fixes
 
 DUE accepts YYYY-MM-DD, "YYYY-MM-DD HH:MM" (local time), today, tomorrow,
 +N (days from today), or "" to clear.
@@ -43,9 +43,10 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-DEFAULT_URL = "https://dav.mailbox.org/caldav/MzU/"
-DEFAULT_USER_ENTRY = "MAILBOX/MAILBOX_USER"
-DEFAULT_PASS_ENTRY = "MAILBOX/MAILBOX_CALDAV_PASSWORD"
+DEFAULT_URL = ""  # no default server: set collectionUrl (doctor explains)
+DEFAULT_USER_ENTRY = "SELFHOSTED/RADICALE_USER"
+DEFAULT_PASS_ENTRY = "SELFHOSTED/RADICALE_PASS"
+PLUGIN_ID = "jeridf.caldav-tasks"
 
 TIMEOUT = 20
 MAX_BODY = 8 * 1024 * 1024
@@ -97,7 +98,7 @@ class Dav:
     def request(self, method, url, body=None, headers=None, ok=(200, 201, 204, 207)):
         req = urllib.request.Request(url, data=body, method=method)
         req.add_header("Authorization", self.auth)
-        req.add_header("User-Agent", "omarchy-mailbox-tasks/1.0")
+        req.add_header("User-Agent", "omarchy-caldav-tasks/2.0")
         for k, v in (headers or {}).items():
             req.add_header(k, v)
         try:
@@ -110,7 +111,7 @@ class Dav:
             if e.code in ok:
                 return e.code, dict(e.headers), e.read(MAX_BODY)
             if e.code in (401, 403):
-                raise Fail("auth", "mailbox.org rejected the credentials (HTTP %d)" % e.code)
+                raise Fail("auth", "The server rejected the credentials (HTTP %d)" % e.code)
             if e.code == 412:
                 raise Fail("conflict", "Task changed on the server; refreshed, try again")
             if e.code == 404:
@@ -119,7 +120,7 @@ class Dav:
         except urllib.error.URLError as e:
             raise Fail("network", "Network error: %s" % getattr(e, "reason", e))
         except TimeoutError:
-            raise Fail("network", "Timed out talking to mailbox.org")
+            raise Fail("network", "Timed out talking to the server")
 
     def href_url(self, href):
         # Only resources directly inside the configured collection.
@@ -408,7 +409,7 @@ def create_task(dav, a):
     uid = str(uuid.uuid4())
     now = utc_stamp()
     lines = [
-        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//jeridf//omarchy-mailbox-tasks//EN",
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//jeridf//omarchy-caldav-tasks//EN",
         "BEGIN:VTODO", "UID:" + uid, "DTSTAMP:" + now, "CREATED:" + now, "LAST-MODIFIED:" + now,
         "SUMMARY:" + escape(summary), "STATUS:NEEDS-ACTION", "PERCENT-COMPLETE:0",
     ]
@@ -608,7 +609,7 @@ class Doctor:
                 self.skip(cid, label)
                 continue
             present = os.path.isfile(os.path.join(store, entry + ".gpg"))
-            what = "your mailbox.org login (email address)" if cid == "userEntry" else "your mailbox.org password (or app password)"
+            what = "your CalDAV username" if cid == "userEntry" else "your CalDAV password (or app password)"
             entries_ok &= self.add(cid, label, "ok" if present else "fail",
                                    fix="Add it: pass insert %s   (store %s)" % (entry, what))
 
@@ -640,7 +641,13 @@ class Doctor:
             self.skip("unlock", "Credentials readable from pass")
 
         if not (user and password):
-            self.skip("login", "Signed in to mailbox.org")
+            self.skip("login", "Signed in to the CalDAV server")
+            self.skip("collection", "Tasks collection")
+            return
+
+        if not a.url:
+            self.add("login", "Task list URL", "fail", detail="collectionUrl is not set",
+                     fix="Set it: omarchy bar set %s collectionUrl https://<server>/<user>/<list>/" % PLUGIN_ID)
             self.skip("collection", "Tasks collection")
             return
 
@@ -649,14 +656,14 @@ class Doctor:
             status, found = propfind_collections(dav, dav.url, "0")
         except Fail as f:
             fix = {
-                "auth": "Check the password in %s. If your account uses two-factor login, CalDAV may need an app password from mailbox.org settings." % a.pass_entry,
+                "auth": "Check the password in %s. If your account uses two-factor login, CalDAV may need an app password." % a.pass_entry,
                 "network": "Check the network connection, then try again.",
-                "input": "Set an https:// URL: omarchy bar set jeridf.mailbox-tasks collectionUrl https://dav.mailbox.org/caldav/<id>/",
+                "input": "Set an https:// URL: omarchy bar set %s collectionUrl https://<server>/<user>/<list>/" % PLUGIN_ID,
             }.get(f.kind, "Try again later.")
-            self.add("login", "Signed in to mailbox.org", "fail", detail=str(f), fix=fix)
+            self.add("login", "Signed in to the CalDAV server", "fail", detail=str(f), fix=fix)
             self.skip("collection", "Tasks collection")
             return
-        self.add("login", "Signed in to mailbox.org", "ok")
+        self.add("login", "Signed in to the CalDAV server", "ok")
 
         here = found[0] if status == 207 and found else None
         if here and ("VTODO" in here["comps"] or not here["comps"]):
@@ -667,7 +674,7 @@ class Doctor:
         suggestions = []
         homes = []
         parent = dav.path.rstrip("/").rsplit("/", 1)[0] + "/"
-        for home in (parent, "/caldav/"):
+        for home in (parent,):
             if home not in homes and home != dav.path:
                 homes.append(home)
         for home in homes:
@@ -686,10 +693,10 @@ class Doctor:
             self.suggested_url = dav.origin + best["href"]
             names = ", ".join("%s (%s)" % (s["name"] or "?", s["href"]) for s in suggestions[:4])
             self.add("collection", "Tasks collection", "fail", detail="%s. Task lists found: %s" % (reason, names),
-                     fix="Use it: omarchy bar set jeridf.mailbox-tasks collectionUrl %s" % self.suggested_url)
+                     fix="Use it: omarchy bar set %s collectionUrl %s" % (PLUGIN_ID, self.suggested_url))
         else:
             self.add("collection", "Tasks collection", "fail", detail=reason,
-                     fix="Create a task list in the mailbox.org web app (Tasks), then run this check again.")
+                     fix="Create a task list on the server (e.g. from Tasks.org), then run this check again.")
 
     def ok(self):
         return all(c["status"] == "ok" for c in self.checks)
@@ -699,7 +706,7 @@ class Doctor:
         def c(code, s):
             return "\033[%sm%s\033[0m" % (code, s) if color else s
         marks = {"ok": c("32", "✓"), "fail": c("31", "✗"), "skip": c("2", "–")}
-        print(c("1", "Mailbox.org Tasks – setup check"))
+        print(c("1", "CalDAV Tasks – setup check"))
         print(c("2", "collection: %s" % self.a.url))
         print()
         for chk in self.checks:
@@ -734,7 +741,7 @@ def doctor(a):
 # ---- entry -----------------------------------------------------------------
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="mbx-tasks")
+    ap = argparse.ArgumentParser(prog="caldav-tasks")
     ap.add_argument("--url", default=DEFAULT_URL)
     ap.add_argument("--user-entry", default=DEFAULT_USER_ENTRY)
     ap.add_argument("--pass-entry", default=DEFAULT_PASS_ENTRY)
@@ -759,6 +766,8 @@ def main(argv):
         return doctor(a)
 
     try:
+        if not a.url:
+            raise Fail("setup", "No task list URL set (collectionUrl)")
         dav = Dav(a.url, pass_show(a.user_entry), pass_show(a.pass_entry))
         error = None
         try:
