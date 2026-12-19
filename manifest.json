@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jeridf.caldav-tasks",
   "name": "CalDAV Tasks",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "author": "jeridf",
   "license": "MIT",
   "description": "Your CalDAV tasks (Radicale, Tasks.org, …) in the bar: see what's due, add, edit, complete and delete without leaving the desktop.",
