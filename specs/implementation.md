@@ -176,3 +176,8 @@ bash tests/live-crud.sh     # touches the server
 | 2026-12-06 | Local release script, no CI | Single maintainer, private repo | GitHub Actions |
 | 2026-12-06 | Release runs only offline tests; `doctor.sh`/`live-crud.sh` stay manual | They need `pass`, GPG, network, and `doctor.sh` output is read by eye; a release gate must be deterministic | Run `doctor.sh` in `scripts/release` |
 | 2026-12-06 | Python tests use stdlib `unittest`, no `.py` rename of the helper | Keeps zero deps and the helper's path stable for QML | pytest; renaming to `mbx_tasks.py` |
+| 2026-12-19 | Backend Mailbox.org → self-hosted Radicale (CT 111, TSDProxy, tailnet only) | Open-Xchange drops `RELATED-TO`, so subtasks can't survive; Radicale keeps it | Tasks.org Cloud, Fastmail/Nextcloud, a plugin-only link convention (`CATEGORIES`) invisible to Tasks.org |
+| 2026-12-19 | Rename to `jeridf.caldav-tasks` (2.0.0, breaking) before adding subtasks | Server-neutral name; keeps the rename diff apart from the feature | Keep the id, change only text |
+| 2026-12-19 | Delete cascades without a choice; complete asks | Matches Tasks.org; completing children is the less obvious side effect | Ask for both |
+| 2026-12-19 | Done parent stays visible (dimmed) while a subtask is open | The open subtask keeps its context | Promote open subtasks to the top level |
+| 2026-12-19 | Shared `tests/fixtures/tree.json` for `Model.treeRows` and mirador `tree_rows` | Two implementations of one ordering; the fixture keeps them identical | One implementation shelled out from QML |
