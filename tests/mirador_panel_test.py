@@ -388,5 +388,37 @@ class PanelTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 0.3)
 
 
+
+def load_panel_module():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("mirador_panel", str(PANEL))
+    spec = importlib.util.spec_from_loader("mirador_panel", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class TreeParity(unittest.TestCase):
+    """Same rows as Model.treeRows for tests/fixtures/tree.json."""
+
+    def test_fixture(self):
+        mp = load_panel_module()
+        fx = json.loads((ROOT / "tests" / "fixtures" / "tree.json").read_text())
+        tasks = mp.sanitize(fx["tasks"])
+        for c in fx["cases"]:
+            rows = mp.tree_rows(tasks, c["showDone"], [u for u, v in c["collapsed"].items() if v])
+            got = ["%d %s %d/%d%s" % (r["depth"], r["task"]["uid"], r["child_done"], r["child_count"],
+                                      " folded" if r["collapsed"] else "") for r in rows]
+            self.assertEqual(got, c["rows"], c["collapsed"])
+
+    def test_descendants(self):
+        mp = load_panel_module()
+        fx = json.loads((ROOT / "tests" / "fixtures" / "tree.json").read_text())
+        tasks = mp.sanitize(fx["tasks"])
+        self.assertEqual(sorted(t["uid"] for t in mp.descendants(tasks, "a")), ["a1", "a2", "a3", "g"])
+        self.assertEqual([t["uid"] for t in mp.descendants(tasks, "l1")], ["l2"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

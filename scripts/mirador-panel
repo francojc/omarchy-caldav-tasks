@@ -155,6 +155,8 @@ def sanitize(raw):
             "dueEpoch": epoch,
             "dueAllDay": t.get("dueAllDay") is True,
             "hasRecurrence": t.get("hasRecurrence") is True,
+            "uid": clean(t.get("uid"), 200),
+            "parentUid": clean(t.get("parentUid"), 200),
         })
     return out
 
@@ -192,6 +194,112 @@ def sort_tasks(tasks):
     done = sorted((t for t in tasks if t["done"]), key=lambda t: t["summary"].lower())
     done.sort(key=lambda t: t["dueDate"], reverse=True)
     return open_ + done
+
+
+# ---- subtasks (mirror of Model.js treeRows; tests/fixtures/tree.json) --------
+
+MAX_DEPTH = 4
+
+
+def tree_rows(tasks, show_done, collapsed=()):
+    """Each task followed by its subtasks, siblings in sort_tasks order.
+
+    Orphans are roots; a done task stays visible (with show_done off) while an
+    open task sits below it; parent loops show once, broken at their first
+    member. Row: dict(task, depth, child_count, child_done, has_children,
+    collapsed).
+    """
+    collapsed = set(collapsed)
+    by_uid = {}
+    for t in tasks:
+        if t["uid"] and t["uid"] not in by_uid:
+            by_uid[t["uid"]] = t
+
+    def parent_of(t):
+        p = by_uid.get(t["parentUid"]) if t["parentUid"] else None
+        return p if p is not t else None
+
+    kids, roots = {}, []
+    for t in tasks:
+        p = parent_of(t)
+        if p:
+            kids.setdefault(p["uid"], []).append(t)
+        else:
+            roots.append(t)
+
+    def children(t):
+        return kids.get(t["uid"], []) if t["uid"] else []
+
+    memo = {}
+
+    def has_open(t, stack=None):
+        if not t["done"]:
+            return True
+        if t["href"] in memo:
+            return memo[t["href"]]
+        stack = stack if stack is not None else set()
+        if t["href"] in stack:
+            return False
+        stack.add(t["href"])
+        r = any(has_open(c, stack) for c in children(t))
+        memo[t["href"]] = r
+        return r
+
+    rows, placed = [], set()
+
+    def place(t, depth):
+        if t["href"] in placed:
+            return
+        placed.add(t["href"])
+        c = children(t)
+        folded = bool(c) and t["uid"] in collapsed
+        rows.append({"task": t, "depth": min(depth, MAX_DEPTH), "child_count": len(c),
+                     "child_done": sum(1 for k in c if k["done"]), "has_children": bool(c),
+                     "collapsed": folded})
+        if not folded:
+            for k in sort_tasks([k for k in c if show_done or has_open(k)]):
+                place(k, depth + 1)
+
+    def place_all(lst):
+        for t in sort_tasks([t for t in lst if show_done or has_open(t)]):
+            place(t, 0)
+
+    place_all(roots)
+
+    def in_loop(t):
+        seen, q = set(), parent_of(t)
+        while q:
+            if q is t:
+                return True
+            if q["href"] in seen:
+                return False
+            seen.add(q["href"])
+            q = parent_of(q)
+        return False
+
+    for t in sort_tasks([t for t in tasks if t["href"] not in placed and in_loop(t)]):
+        if t["href"] not in placed:
+            place_all([t])
+    return rows
+
+
+def descendants(tasks, uid):
+    kids = {}
+    for t in tasks:
+        if t["parentUid"] and t["parentUid"] != t["uid"]:
+            kids.setdefault(t["parentUid"], []).append(t)
+    out, seen = [], {uid}
+
+    def walk(u):
+        for c in kids.get(u, []):
+            if c["uid"] in seen:
+                continue
+            seen.add(c["uid"])
+            out.append(c)
+            walk(c["uid"])
+    if uid:
+        walk(uid)
+    return out
 
 
 def due_label(t, now):
