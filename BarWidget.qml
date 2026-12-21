@@ -34,7 +34,12 @@ BarWidget {
     : badgeMode === "open" ? panel.openCount
     : badgeMode === "due" ? panel.overdueCount + panel.todayCount
     : 0
+  // Never connected (no server saved), credentials unreadable, server
+  // unreachable, or normal. A fresh install must not look like a network
+  // error, so it gets the settings glyph.
+  readonly property bool notConnected: !!panel && !panel.loaded && panel.errorKind === "setup"
   readonly property string icon: panel && panel.authFailed ? "󱦃"
+    : root.notConnected ? "󰒓"
     : panel && panel.errorText !== "" && !panel.loaded ? "󰧠"
     : "󰝖"
 
@@ -79,6 +84,8 @@ BarWidget {
     active: !!root.panel && root.panel.overdueCount > 0
     tooltipText: !root.panel ? ""
       : root.panel.authFailed ? strings.t("bar.tooltipAuth")
+      : root.notConnected ? strings.t("bar.tooltipSetup")
+      : root.panel.errorText !== "" && !root.panel.loaded ? strings.t("bar.tooltipServer")
       : root.panel.overdueCount > 0
         ? strings.t("bar.tooltipOverdue").arg(I18n.formatNumber(root.panel.openCount)).arg(I18n.formatNumber(root.panel.overdueCount))
         : strings.tn("bar.tooltipOpen", root.panel.openCount).arg(I18n.formatNumber(root.panel.openCount))

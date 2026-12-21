@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.0.1 – 2026-12-21
+
+### Fixed
+
+- A widget with no connection saved showed the *server unreachable* glyph and a tooltip claiming "0 open tasks", which read as "nothing installed". It now shows the settings glyph (󰒓) and says "Not connected yet — click to set up your task list"; an unreachable server gets its own tooltip.
+- Opening the panel on a fresh install (no settings file, no `collectionUrl`) opens the connection form instead of an empty list, once per session.
+
+### Docs
+
+- README: the bar-icon legend and troubleshooting now cover a fresh install.
+
 ## 3.0.0 – 2026-12-21
 
 Public release. The plugin is now installable and configurable by anyone with a CalDAV server, without a password store and without a command line.

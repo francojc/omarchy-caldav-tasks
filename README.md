@@ -64,7 +64,7 @@ The password never goes on a command line: the panel hands it to the helper on s
 | Settings: `Enter` in a field | Save and test the connection |
 | Settings: `Esc` | Close the settings |
 
-Bar icon: 󰝖 normal (red when something is overdue), 󰧠 can't reach the server yet, 󱦃 can't read the saved password.
+Bar icon: 󰝖 normal (red when something is overdue), 󰒓 not connected yet — click it to set the task list up, 󰧠 can't reach the server, 󱦃 can't read the saved password. A fresh install shows the gear until a connection is saved.
 
 Due accepts `2026-12-31`, `2026-12-31 14:00` (local), `today`/`hoy`, `tomorrow`/`mañana`, `+3`; empty clears it.
 
@@ -181,6 +181,8 @@ Network: HTTPS to the configured collection only, 20 s timeout, 8 MiB response c
 
 | Symptom | What to do |
 | --- | --- |
+| Nothing in the bar after install | The widget sits where `--section` put it, usually the right end. Check `omarchy plugin list` says *enabled*, and `omarchy bar get jeridf.caldav-tasks badge`. |
+| 󰒓 in the bar, "Not connected yet" | No server saved: open the panel and fill in the connection. |
 | 󱦃 in the bar, "can't read the saved password" | The keyring or GPG is locked. Open the settings and re-enter it, or run the check in a terminal (`Settings → Check → Check in terminal`). |
 | 󰧠 in the bar, "can't reach the server" | Address, network, or the login. `Settings → Check` runs the same check the panel runs on a failed sync, and says which one. |
 | "Task list not found" | The address is not a task list. `Find my task lists` on the same server shows what is there. |

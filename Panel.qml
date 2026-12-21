@@ -90,6 +90,9 @@ Panel {
 
   // ---- settings (connection file, keyring, display prefs) -----------------
   property string settingsSection: "connection"   // connection | display | terminal | checks
+  property bool settingsShownOnce: false
+  property bool pendingFirstSetup: false   // open the settings once `config show` answers
+  property bool configKnown: false         // `config show` has answered at least once
   property bool settingsBusy: false
   property string settingsError: ""
   property string settingsNotice: ""
@@ -143,6 +146,14 @@ Panel {
     root.mode = "list"
     root.confirmHref = ""
     root.controller.show()
+    // A fresh install has nowhere to connect yet: show the connection form
+    // instead of an empty list, once per session. When the settings file has
+    // not been read yet, wait for `config show` to answer first.
+    if (!root.settingsShownOnce && !root.configExists && root.collectionUrl === "") {
+      root.settingsShownOnce = true
+      if (root.configKnown) root.openSettings("connection")
+      else root.pendingFirstSetup = true
+    }
     // A sync on every open, unless one just happened.
     if (!root.busy && Date.now() - root.lastSync > 30000) refresh()
   }
@@ -284,10 +295,12 @@ Panel {
 
   function finishConfigShow(text) {
     root.settingsBusy = false
+    root.configKnown = true
     var cfg = Model.parseConfig(text)
     if (!cfg.ok) {
       root.configExists = false
       if (root.mode === "settings") root.settingsError = cfg.error || strings.t("settings.helperFailed")
+      root.afterConfigKnown()
       return
     }
     root.configExists = cfg.exists
@@ -301,6 +314,15 @@ Panel {
       root.formUserEntry = cfg.userEntry
       root.formPassEntry = cfg.passEntry
     }
+    root.afterConfigKnown()
+  }
+
+  // A pending first-run decision, resolved once the settings file is known.
+  function afterConfigKnown() {
+    if (!root.pendingFirstSetup) return
+    root.pendingFirstSetup = false
+    if (!root.configExists && root.collectionUrl === "" && root.mode === "list")
+      root.openSettings("connection")
   }
 
   function openSettings(section) {
