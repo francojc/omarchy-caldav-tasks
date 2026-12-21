@@ -133,7 +133,7 @@
   "settings.needPassEntries": "Faltan las dos entradas de pass: una para el usuario y otra para la contraseña.",
   "settings.calin": "Mostrar las tareas en calinator",
   "settings.calinHint": "Después de cada sincronización, escribe las tareas pendientes en una carpeta que calinator lee como calendario de solo lectura. calinator no admite tareas, así que aparecen como eventos de día completo en su fecha de vencimiento; edítalas aquí, no allí.",
-  "settings.calinSetup": "Configúralo una vez: añade esa carpeta como cuenta «Carpeta local» en calinator (usa el comando de abajo en una terminal o desde la app). Calinator la relee al arrancar y con `s`.",
+  "settings.calinSetup": "Configúralo una vez: añade esa carpeta como cuenta «Carpeta local» en calinator — usa el comando de abajo o añádela desde la app. Calinator la relee al arrancar y con `s`.",
   "settings.mirrorNow": "Escribir el calendario ahora",
   "settings.mirrorWrote": "%1 eventos escritos, %2 eliminados."
 }

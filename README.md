@@ -134,11 +134,33 @@ While the form is open the tile captures input, so typing `q` or `t` goes into t
 2. Add the folder once: the command is on screen (`calinator accounts add vdir ~/.local/share/omarchy/caldav-tasks/calinator`), or press **Write the calendar now** and add it from the app (`@` → `a` → **Local folder**).
 3. calinator re-reads the folder at start and on `s`.
 
-It is read-only by contract: the panel stays the editor, and an edit made to a mirrored event in calinator is overwritten by the next run. Tasks without a due date are skipped (a calendar has nowhere to put them); completed ones are left out unless you run the script with `--include-completed`. It runs after each panel sync while the setting is on, and it can also run from a timer of your own:
+It is read-only by contract: the panel stays the editor, and an edit made to a mirrored event in calinator is overwritten by the next run. Tasks without a due date are skipped (a calendar has nowhere to put them); completed ones are left out unless you run the script with `--include-completed`. It runs after each panel sync while the setting is on. To refresh it without opening the panel, point a timer at it (optional):
 
 ```ini
-# ~/.config/systemd/user/caldav-tasks-mirror.timer + .service, optional
-ExecStart=/home/you/.config/omarchy/plugins/jeridf.caldav-tasks/scripts/calinator-mirror
+# ~/.config/systemd/user/caldav-tasks-mirror.service
+[Unit]
+Description=Write the CalDAV tasks calendar for calinator
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/omarchy/plugins/jeridf.caldav-tasks/scripts/calinator-mirror
+```
+
+```ini
+# ~/.config/systemd/user/caldav-tasks-mirror.timer
+[Unit]
+Description=Refresh the CalDAV tasks calendar every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+
+[Install]
+WantedBy=timers.target
+```
+
+```
+systemctl --user daemon-reload
+systemctl --user enable --now caldav-tasks-mirror.timer
 ```
 
 ## Settings

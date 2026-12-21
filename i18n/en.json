@@ -127,7 +127,7 @@
   "settings.needPassEntries": "Two pass entries are needed: one for the username, one for the password.",
   "settings.calin": "Show tasks in calinator",
   "settings.calinHint": "After each sync, write the open tasks into a folder calinator reads as a read-only calendar. calinator has no task support, so they show as all-day events on their due date; edit them here, not there.",
-  "settings.calinSetup": "Set it up once: add that folder as a “Local folder” account in calinator (Add the command below in a terminal or from the app). Calinator then re-reads it at start and on `s`.",
+  "settings.calinSetup": "Set it up once: add that folder as a “Local folder” account in calinator — run the command below, or add it from the app. Calinator then re-reads it at start and on `s`.",
   "settings.mirrorNow": "Write the calendar now",
   "settings.mirrorWrote": "%1 events written, %2 removed."
 }
