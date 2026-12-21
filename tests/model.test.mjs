@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 
 const src = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
 const M = {}
-vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, reviewFields, cascadeScope, parseResult, clampIndex, treeRows, descendants, openDescendantCount, descendantCount, parentRowIndex, toggleArgs, deleteArgs, normalizeUrl, connectionProblem, configSetArgs, configTestArgs, listsArgs, parseConfig, parseLists, parseTest, passwordSource, miradorCommand, AUTH_MODES, doctorCommandPlain, scriptPath, parseMirror})", { M })
+vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, todayRows, viewRows, selectionIndex, categoryText, parseCategories, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, capture, missedSchedule, reviewFields, cascadeScope, parseResult, clampIndex, treeRows, descendants, openDescendantCount, descendantCount, parentRowIndex, tomorrowArgs, toggleArgs, deleteArgs, normalizeUrl, connectionProblem, configSetArgs, configTestArgs, listsArgs, parseConfig, parseLists, parseTest, passwordSource, miradorCommand, AUTH_MODES, doctorCommandPlain, scriptPath, parseMirror})", { M })
 
 const now = new Date(2026, 11, 6, 12, 0)
 const t = (o) => M.sanitizeTasks([{ href: "/caldav/MzU/a.ics", summary: "x", ...o }])[0]
@@ -416,5 +416,88 @@ function panelHandlers(names, env) {
   panel.runMirror()
   assert.equal(mirrorProc.running, false)
   assert.equal(starts, 2)
+}
+{
+  const noon = new Date(2026, 0, 1, 12)
+  const tasks = [
+    { uid: "p", href: "/p", summary: "Parent", done: true, dueDate: "2026-01-01" },
+    { uid: "c", href: "/c", parentUid: "p", dueDate: "2026-01-01" },
+    { uid: "t", href: "/t", dueDate: "2026-01-01", dueTime: "11:30", dueEpoch: +noon - 1800000 },
+    { uid: "n", href: "/n", dueDate: "2026-01-02" }
+  ]
+  assert.equal(M.treeRows(tasks, false, {p:true}).length, 3)
+  const rows = M.todayRows(tasks, noon)
+  assert.equal(rows[1].context, "Parent")
+  assert.deepEqual(Array.from(rows, r => r.group), ["overdue", "today"])
+  for (const time of [noon, new Date(2026, 0, 2)]) {
+    const tally = M.counts(tasks, time)
+    assert.equal(M.todayRows(tasks, time).length, tally.overdue + tally.today)
+  }
+}
+{
+  const clock = new Date(2026, 11, 31)
+  for (const [title, suffix] of [["Grade papers", "tomorrow 14:00 !high"], ["Revisar", "mañana 14:00 !alta"]]) {
+    const parsed = M.capture(title + " " + suffix, clock)
+    assert.equal(parsed.summary, title)
+    assert.equal(parsed.due, "2027-01-01 14:00")
+    assert.equal(parsed.priorityLevel, "high")
+    assert.equal(M.saveArgs("", parsed)[0], "create")
+  }
+  for (const [input, due] of [
+    ["Call today at 16:00", "2026-12-31 16:00"],
+    ["Call TOMORROW AT 09:15 #work !high", "2027-01-01 09:15"],
+    ["Revisar hoy a las 16:00", "2026-12-31 16:00"],
+    ["Reunión mañana a la 1:30", "2027-01-01 1:30"],
+    ["Call 2027-01-02 at 10:30", "2027-01-02 10:30"]
+  ]) {
+    const parsed = M.capture(input, clock)
+    assert.equal(parsed.summary, input.split(" ")[0])
+    const args = M.saveArgs("", parsed)
+    assert.equal(args[args.indexOf("--due") + 1], due)
+  }
+  const tagged = "Call about consultation today at 16:30 #personal"
+  const parsed = M.capture(tagged, clock)
+  assert.equal(parsed.summary, "Call about consultation")
+  assert.equal(parsed.due, "2026-12-31 16:30")
+  assert.equal(parsed.categories, "personal")
+  assert.equal(M.missedSchedule(tagged, parsed), false)
+  assert.equal(M.missedSchedule(tagged, {due: ""}), true)
+  for (const line of ["Call today at 25:30 #personal", "Leer hoy a las 16:30 ???"]) {
+    assert.equal(M.missedSchedule(line, M.capture(line, clock)), true)
+  }
+  assert.equal(M.missedSchedule("Call about consultation", {due: ""}), false)
+  for (const title of ["Call at 16:00", "Call today at 26:00", "Call today at", "Read 14:00", "Call today tomorrow", "Buy !alta !baja", "Do today 25:00", "mañana"])
+    assert.equal(M.capture(title, clock).summary, title)
+}
+{
+  const tags = ["uno, dos", "a\\b", "Investigación"]
+  assert.deepEqual([...M.parseCategories(M.categoryText(tags))], tags)
+  const parsed = M.capture("Leer mañana #SLA #docencia !alta", now)
+  assert.equal(parsed.summary, "Leer")
+  assert.equal(parsed.categories, "SLA, docencia")
+  assert.equal(JSON.parse(M.saveArgs("", parsed).at(-1))[1], "docencia")
+  const tasks = M.sanitizeTasks([
+    { href: "/a.ics", summary: "Revisión", description: "Español", categories: tags, dueDate: "2026-12-06" },
+    { href: "/b.ics", summary: "Clases", categories: ["docencia"] }
+  ])
+  const rows = q => M.viewRows(tasks, false, false, {}, now, q)
+  assert.equal(rows("revision español #investigacion")[0].task.href, "/a.ics")
+  assert.equal(rows("INVESTIGACIÓN").length, 1)
+  assert.equal(rows("#doc").length, 0)
+  assert.equal(rows("#docencia").length, 1)
+  assert.equal(M.viewRows(tasks, true, false, {}, now, "#docencia").length, 0)
+  assert.equal(rows("")[M.selectionIndex(rows(""), "/b.ics", 0)].task.href, "/b.ics")
+  const form = {summary: "Revisión", description: "Español", categories: "", due: "2026-12-06", priorityLevel: "none"}
+  assert.deepEqual([...M.saveArgs("/a.ics", form, "", tasks[0])].slice(-2), ["--categories", "[]"])
+}
+{
+  const a = {href: "/a.ics", etag: '"v1"', dueDate: "2026-12-06", summary: "A"}
+  const b = {...a, href: "/b.ics", summary: "B"}
+  assert.deepEqual([...M.tomorrowArgs(a)], ["update", "--href", a.href, "--etag", a.etag, "--tomorrow"])
+  for (const skipped of [null, {...a, done: true}, {...a, hasRecurrence: true}, {...a, etag: ""}])
+    assert.equal(M.tomorrowArgs(skipped).length, 0)
+  const after = M.todayRows([a, {...b, dueDate: "2026-12-07"}], now)
+  assert.equal(after[M.selectionIndex(after, b.href, 1)].task.href, a.href)
+  assert.equal(M.selectionIndex([], a.href, 0), -1)
 }
 console.log("model tests: ok")

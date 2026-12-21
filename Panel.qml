@@ -43,6 +43,9 @@ Panel {
   property string errorText: ""
   property bool authFailed: false
   property real lastSync: 0
+  readonly property string syncLabel: lastSync > 0
+    ? strings.t(stale ? "sync.stale" : "sync.last").arg(new Date(lastSync).toLocaleString(labelLocale, Locale.ShortFormat))
+    : ""
   property string pendingKind: ""
   property string errorKind: ""
   property date now: new Date()
@@ -81,7 +84,12 @@ Panel {
   // restart clears it.
   property var collapsed: ({})
   // Rows: { task, depth, childCount, childDone, hasChildren, collapsed }
-  readonly property var visible_: Model.treeRows(tasks, showDone, collapsed)
+  property bool todayOnly: false
+  property string query: ""
+  property bool searching: false
+  property string beforeSearch: ""
+  property int beforeIndex: 0
+  readonly property var visible_: Model.viewRows(tasks, todayOnly, showDone, collapsed, now, query)
   readonly property var tally: Model.counts(tasks, now)
   readonly property int openCount: tally.open
   readonly property int overdueCount: tally.overdue
@@ -111,7 +119,7 @@ Panel {
   property string pendingSecret: ""
 
   property string mode: "list"          // "list" | "form" | "settings"
-  readonly property bool textMode: root.mode === "form" || root.mode === "settings"
+  readonly property bool textMode: root.mode !== "list" || root.searching
   property int cursorIndex: 0
   property string confirmHref: ""
   property string confirmSummary: ""
@@ -162,10 +170,11 @@ Panel {
       else root.pendingFirstSetup = true
     }
     // A sync on every open, unless one just happened.
-    if (!root.busy && Date.now() - root.lastSync > 30000) refresh()
+    if (!root.busy && (root.stale || Date.now() - root.lastSync > 30000)) refresh()
   }
 
   function close() {
+    root.searching = false
     root.confirmHref = ""
     root.mode = "list"
     root.controller.hide()
@@ -213,6 +222,10 @@ Panel {
       root.lastSync = Date.now()
     }
     root.now = new Date()
+    if (root.pendingKind === "tomorrow" && r.tasks) {
+      root.cursorIndex = Model.selectionIndex(root.visible_, root.movingHref, root.movingIndex)
+      if (panel.loadedContent) panel.loadedContent.revealSelection()
+    }
     if (r.ok) {
       root.errorText = ""
       root.errorKind = ""
@@ -239,7 +252,7 @@ Panel {
           root.formError = strings.t("form.copyOnly")
         } else {
           root.reviewTask = fresh
-          root.keepDraft = [false, false, false, false]
+          root.keepDraft = [false, false, false, false, false]
           root.errorText = ""
           Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.reviewBox.forceActiveFocus() })
         }
@@ -703,8 +716,46 @@ Panel {
   }
 
   // ---- actions ------------------------------------------------------------
+  function beginSearch() {
+    if (!query) {
+      var t = currentTask()
+      root.beforeSearch = t ? t.href : ""
+      root.beforeIndex = root.cursorIndex
+    }
+    root.searching = true
+    Qt.callLater(function() {
+      if (panel.loadedContent) panel.loadedContent.searchField.forceActiveFocus()
+    })
+  }
+
+  function endSearch(clear) {
+    root.searching = false
+    var c = panel.loadedContent
+    if (!c) return
+    if (clear || !root.query.trim()) {
+      c.searchField.text = ""
+      root.query = ""
+      root.cursorIndex = Model.selectionIndex(root.visible_, root.beforeSearch, root.beforeIndex)
+    }
+    c.forceActiveFocus()
+    c.revealSelection()
+  }
+
   function currentRow() {
     return cursorIndex >= 0 && cursorIndex < visible_.length ? visible_[cursorIndex] : null
+  }
+
+  property string movingHref: ""
+  property int movingIndex: 0
+  function moveTomorrow() {
+    if (root.busy || root.textMode || root.confirmHref || root.setupProblem) return
+    var task = currentTask()
+    if (!task) return
+    var args = Model.tomorrowArgs(task)
+    if (!args.length) { root.errorText = strings.t("move.skip"); return }
+    root.movingHref = task.href
+    root.movingIndex = root.cursorIndex
+    run(args, "tomorrow")
   }
 
   function currentTask() {
@@ -795,6 +846,14 @@ Panel {
     if (r && r.collapsed) setCollapsed(r.task.uid, false)
   }
 
+  property bool capturing: false
+  function startCapture() {
+    if (root.mode !== "list" || root.confirmHref || root.setupProblem) return
+    if (!root.opened) root.controller.show()
+    root.now = new Date()
+    openForm(null, null, true)
+  }
+
   function startCreate() { openForm(null) }
   function startEdit(task) { if (task) openForm(task) }
   function startSubtask(parent) {
@@ -821,11 +880,14 @@ Panel {
     c.dueField.text = values[1]
     root.formPriority = values[2]
     c.notesField.text = values[3]
+    c.categoryField.text = values[4]
     c.titleField.forceActiveFocus()
   }
 
-  function openForm(task, parent) {
-    if (root.busy || root.stale || root.reviewTask || root.copyOnly) return
+  function openForm(task, parent, quick) {
+    if ((root.busy && !(quick && root.pendingKind === "list")) || root.stale || root.reviewTask || root.copyOnly) return
+    root.searching = false
+    root.capturing = !!quick
     root.confirmHref = ""
     root.reviewTask = null
     root.copyOnly = false
@@ -842,6 +904,7 @@ Panel {
       c.titleField.text = task ? task.summary : ""
       c.dueField.text = task ? Model.dueInput(task) : ""
       c.notesField.text = task ? task.description : ""
+      c.categoryField.text = task ? Model.categoryText(task.categories) : ""
       c.titleField.selectAll()
       c.titleField.forceActiveFocus()
       // Opened straight into the form, the panel takes the keyboard after
@@ -855,7 +918,7 @@ Panel {
     interval: 120
     onTriggered: {
       var c = panel.loadedContent
-      if (c && root.mode === "form" && !c.dueField.activeFocus && !c.notesField.activeFocus)
+      if (c && root.mode === "form" && !c.dueField.activeFocus && !c.notesField.activeFocus && !c.categoryField.activeFocus)
         c.titleField.forceActiveFocus()
     }
   }
@@ -877,9 +940,16 @@ Panel {
     if (!Model.dueInputValid(c.dueField.text)) { root.formError = strings.t("form.badDue"); c.dueField.forceActiveFocus(); return }
     titleRefocus.stop()
     root.formError = ""
-    var args = Model.saveArgs(root.editingHref, {
+    var quick = root.capturing ? Model.capture(summary, root.now) : null
+    if (quick && Model.missedSchedule(summary, quick)) {
+      root.formError = strings.t("capture.checkDue")
+      c.titleField.forceActiveFocus()
+      return
+    }
+    var args = Model.saveArgs(root.editingHref, quick || {
       summary: summary,
       description: c.notesField.text,
+      categories: c.categoryField.text,
       due: c.dueField.text,
       priorityLevel: root.formPriority
     }, root.formParentUid, root.originalTask)
@@ -939,6 +1009,11 @@ Panel {
 
     content: PanelKeyCatcher {
       id: keys
+      property alias searchField: searchField
+      property alias categoryField: categoryField
+      function revealSelection() {
+        Qt.callLater(function() { if (root.cursorIndex >= 0) listView.positionViewAtIndex(root.cursorIndex, ListView.Contain) })
+      }
       property alias titleField: titleField
       property alias dueField: dueField
       property alias notesField: notesField
@@ -972,6 +1047,7 @@ Panel {
       onCloseRequested: {
         if (root.mode === "settings") root.closeSettings()
         else if (root.confirmHref) root.cancelDelete()
+        else if (root.query) root.endSearch(true)
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
@@ -988,11 +1064,15 @@ Panel {
           return
         }
         if (t === "," ) root.openSettings("connection")
+        else if (t === "/") root.beginSearch()
+        else if (t === "q") root.startCapture()
+        else if (t === "t") root.moveTomorrow()
         else if (t === "n" || t === "a") root.startCreate()
         else if (t === "s") root.startSubtask(root.currentTask())
         else if (t === "e") root.startEdit(root.currentTask())
         else if (t === "r") root.refresh()
-        else if (t === "d") root.showDone = !root.showDone
+        else if (t === "v") root.todayOnly = !root.todayOnly
+        else if (t === "d" && !root.todayOnly) root.showDone = !root.showDone
       }
 
       // ================= LIST =================
@@ -1001,6 +1081,54 @@ Panel {
         visible: root.mode === "list"
         width: parent.width
         spacing: Style.space(8)
+
+        PlainText {
+          visible: !!root.syncLabel
+          width: parent.width
+          font.pixelSize: Style.font.caption
+          color: root.stale ? Commons.Color.urgent : root.dim
+          text: root.syncLabel
+        }
+
+        Row {
+          spacing: Style.space(6)
+          Button {
+            selected: !root.todayOnly
+            text: strings.t("view.all")
+            onClicked: root.todayOnly = false
+          }
+          Button {
+            selected: root.todayOnly
+            text: strings.t("view.today")
+            onClicked: root.todayOnly = true
+          }
+          PlainText {
+            anchors.verticalCenter: parent.verticalCenter
+            font.pixelSize: Style.font.caption
+            color: root.dim
+            text: strings.t("view.hint")
+          }
+        }
+
+        TextField {
+          id: searchField
+          visible: root.searching || !!root.query
+          width: parent.width
+          maximumLength: 200
+          placeholderText: strings.t("search.hint")
+          onActiveFocusChanged: if (activeFocus && !root.searching) root.beginSearch()
+          onTextEdited: {
+            root.query = text
+            root.cursorIndex = 0
+            listView.positionViewAtBeginning()
+          }
+          Keys.onPressed: function(e) {
+            if (e.key === Qt.Key_Escape) root.endSearch(true)
+            else if (e.key === Qt.Key_Enter || e.key === Qt.Key_Return || e.key === Qt.Key_Down) root.endSearch(false)
+            else return
+            e.accepted = true
+          }
+        }
 
         // Header
         Item {
@@ -1039,6 +1167,7 @@ Panel {
             spacing: Style.space(4)
 
             Button {
+              visible: !root.todayOnly
               iconText: root.showDone ? "󰈉" : "󰈈"
               tooltipText: root.showDone ? strings.t("panel.hideDone") : strings.tn("panel.showDone", root.doneCount).arg(Commons.I18n.formatNumber(root.doneCount))
               horizontalPadding: Style.space(6)
@@ -1174,7 +1303,7 @@ Panel {
           topPadding: Style.space(14)
           bottomPadding: Style.space(14)
           color: root.dim
-          text: root.doneCount > 0 && !root.showDone ? strings.t("panel.allDone") : strings.t("panel.empty")
+          text: root.query ? strings.t("search.none") : root.todayOnly ? strings.t("view.empty") : root.doneCount > 0 && !root.showDone ? strings.t("panel.allDone") : strings.t("panel.empty")
         }
 
         ListView {
@@ -1275,7 +1404,7 @@ Panel {
               anchors.right: meta.left
               anchors.rightMargin: Style.space(8)
               anchors.verticalCenter: parent.verticalCenter
-              text: row.task.summary
+              text: row.task.summary + (row.modelData.context ? "  ‹ " + row.modelData.context : "")
               color: row.task.done ? root.dim : root.fg
               font.strikeout: row.task.done
             }
@@ -1287,6 +1416,13 @@ Panel {
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(6)
 
+              PlainText {
+                visible: !!row.modelData.group
+                anchors.verticalCenter: parent.verticalCenter
+                color: row.modelData.group === "overdue" ? Commons.Color.urgent : root.dim
+                font.pixelSize: Style.font.caption
+                text: visible ? strings.t("view." + row.modelData.group) : ""
+              }
               // subtask progress, e.g. 2/5
               PlainText {
                 visible: row.modelData.hasChildren
@@ -1435,13 +1571,13 @@ Panel {
       Column {
         id: formColumn
         visible: root.mode === "form" && !root.reviewTask
-        enabled: !root.busy
+        enabled: !root.busy || root.pendingKind === "list"
         width: parent.width
         spacing: Style.space(6)
 
         PlainText {
           width: parent.width
-          text: root.editingHref ? strings.t("form.editTitle")
+          text: root.capturing ? strings.t("capture.title") : root.editingHref ? strings.t("form.editTitle")
             : root.formParentUid ? strings.t("form.newSubtaskTitle") : strings.t("form.newTitle")
           font.pixelSize: Style.font.heading
           font.bold: true
@@ -1461,15 +1597,27 @@ Panel {
           id: titleField
           readOnly: root.copyOnly || (!!root.originalTask && root.originalTask.summaryClipped)
           width: parent.width
-          placeholderText: strings.t("form.titlePlaceholder")
+          placeholderText: root.capturing ? strings.t("capture.example") : strings.t("form.titlePlaceholder")
           maximumLength: 500
-          KeyNavigation.tab: dueField
+          onTextEdited: if (root.capturing) root.formError = ""
+          KeyNavigation.tab: root.capturing ? saveButton : dueField
           Keys.onPressed: function(e) { formKeys.handle(e, true) }
         }
 
-        PlainText { text: strings.t("form.due"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
+        PlainText {
+          visible: root.capturing
+          width: parent.width
+          color: root.dim
+          wrapMode: Text.Wrap
+          elide: Text.ElideNone
+          readonly property var preview: Model.capture(titleField.text, root.now)
+          text: [preview.due || strings.t("capture.noDue"), preview.categories, strings.t("prio." + preview.priorityLevel), preview.summary].filter(Boolean).join(" · ")
+        }
+
+        PlainText { visible: !root.capturing; text: strings.t("form.due"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
         TextField {
           id: dueField
+          visible: !root.capturing
           readOnly: root.copyOnly
           width: parent.width
           placeholderText: strings.t("form.duePlaceholder")
@@ -1480,9 +1628,10 @@ Panel {
           Keys.onPressed: function(e) { formKeys.handle(e, true) }
         }
 
-        PlainText { text: strings.t("form.priority"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
+        PlainText { visible: !root.capturing; text: strings.t("form.priority"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
         ButtonGroup {
           id: priorityGroup
+          visible: !root.capturing
           enabled: !root.copyOnly
           value: root.formPriority
           options: [
@@ -1492,13 +1641,32 @@ Panel {
             { value: "low", label: strings.t("prio.low"), icon: "󰈻" }
           ]
           onChanged: function(v) { root.formPriority = v }
-          KeyNavigation.tab: notesField
+          KeyNavigation.tab: categoryField
           KeyNavigation.backtab: dueField
           Keys.onEscapePressed: root.cancelForm()
         }
 
-        PlainText { text: root.originalTask && root.originalTask.descriptionClipped ? strings.t("form.clippedNotes") : strings.t("form.notes"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
+        PlainText {
+          visible: !root.capturing
+          text: strings.t(root.originalTask && root.originalTask.categoriesClipped ? "form.clippedCategories" : "form.categories")
+          color: root.dim
+          font.pixelSize: Style.font.caption
+        }
+        TextField {
+          id: categoryField
+          visible: !root.capturing
+          width: parent.width
+          readOnly: root.copyOnly || (!!root.originalTask && root.originalTask.categoriesClipped)
+          maximumLength: 32768
+          placeholderText: strings.t("form.categoryHint")
+          KeyNavigation.tab: notesField
+          KeyNavigation.backtab: priorityGroup
+          Keys.onPressed: function(e) { formKeys.handle(e, true) }
+        }
+
+        PlainText { visible: !root.capturing; text: root.originalTask && root.originalTask.descriptionClipped ? strings.t("form.clippedNotes") : strings.t("form.notes"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
         QQC.ScrollView {
+          visible: !root.capturing
           width: parent.width
           height: Style.space(96)
 
@@ -1520,7 +1688,7 @@ Panel {
             bottomPadding: Style.spacing.inputPaddingY
             KeyNavigation.priority: KeyNavigation.BeforeItem
             KeyNavigation.tab: saveButton
-            KeyNavigation.backtab: priorityGroup
+            KeyNavigation.backtab: categoryField
             Keys.onPressed: function(e) { formKeys.handle(e, false) }
             background: BorderSurface {
               color: Style.controlFill(notesField.activeFocus, notesField.hovered, Commons.Color.foreground, Commons.Color.accent)
@@ -1565,7 +1733,7 @@ Panel {
               bordered: true
               selected: true
               focusable: true
-              KeyNavigation.backtab: notesField
+              KeyNavigation.backtab: root.capturing ? titleField : notesField
               KeyNavigation.tab: titleField
               onClicked: root.saveForm()
               Keys.onEscapePressed: root.cancelForm()
@@ -1578,7 +1746,7 @@ Panel {
           color: Util.alpha(Commons.Color.popups.text, 0.4)
           font.pixelSize: Style.font.caption
           horizontalAlignment: Text.AlignHCenter
-          text: strings.t("form.hints")
+          text: strings.t(root.capturing ? "capture.hints" : "form.hints")
         }
 
         QtObject {
@@ -1599,7 +1767,7 @@ Panel {
         width: parent.width
         spacing: Style.space(6)
         readonly property var fields: root.reviewTask ? Model.reviewFields(root.originalTask,
-          [titleField.text, dueField.text, root.formPriority, notesField.text], root.reviewTask) : []
+          [titleField.text, dueField.text, root.formPriority, notesField.text, categoryField.text], root.reviewTask) : []
         PlainText {
           width: parent.width
           wrapMode: Text.WordWrap
@@ -1617,15 +1785,15 @@ Panel {
             color: Commons.Color.foreground
             wrapMode: TextEdit.Wrap
             text: reviewColumn.fields.map(function(f, i) {
-              var label = strings.t(["form.title", "form.due", "form.priority", "form.notes"][i])
-              if (f.clipped) label = strings.t(i === 0 ? "form.clippedTitle" : "form.clippedNotes")
+              var label = strings.t(["form.title", "form.due", "form.priority", "form.notes", "form.categories"][i])
+              if (f.clipped) label = strings.t(i === 0 ? "form.clippedTitle" : i === 4 ? "form.clippedCategories" : "form.clippedNotes")
               var mark = f.editable ? (root.keepDraft[i] ? "[x] " : "[ ] ") + (i + 1) + " " : ""
               return mark + label + "\n" + strings.t("form.server") + " " + f.server
                 + "\n" + strings.t("form.draft") + " " + f.draft
             }).join("\n\n")
             Keys.onPressed: function(e) {
               var i = e.key - Qt.Key_1
-              if (i >= 0 && i < 4 && reviewColumn.fields[i].editable) {
+              if (i >= 0 && i < 5 && reviewColumn.fields[i].editable) {
                 var next = root.keepDraft.slice()
                 next[i] = !next[i]
                 root.keepDraft = next

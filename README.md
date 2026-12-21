@@ -54,7 +54,9 @@ The password never goes on a command line: the panel hands it to the helper on s
 | List: `h`/`←` | Fold a parent; on a subtask, go to its parent |
 | List: `l`/`→`, chevron click | Unfold |
 | List: `x`, `Delete` | Delete (confirm with `y`/`Enter`, cancel `n`/`Esc`); a parent takes its subtasks with it |
-| List: `d` | Show/hide completed |
+| List: `d` | Show/hide completed in All |
+| List: `v` | Switch All (default) / Today. Today lists overdue then due-today open tasks, ignoring folds and showing parent names as context. |
+| List: `t` | Set the selected open, non-recurring task due tomorrow. Keeps local clock time; undated tasks become all-day. In setup, `t` still opens diagnostics. |
 | List: `r` | Refresh |
 | List: `,` | Settings |
 | Form: `Tab` | Next field |
@@ -68,11 +70,23 @@ Bar icon: 󰝖 normal (red when something is overdue), 󰒓 not connected yet �
 
 Due accepts `2026-12-31`, `2026-12-31 14:00` (local), `today`/`hoy`, `tomorrow`/`mañana`, `+3`; empty clears it.
 
-IPC: `omarchy-shell jeridf.caldav-tasks {toggle|open|close|refresh|add}`. A hotkey example for `~/.config/hypr/bindings.conf`:
+IPC: `omarchy-shell jeridf.caldav-tasks {toggle|open|close|refresh|add|capture}`. Suggested shortcut: **Super+Alt+T** toggles the panel. Check `omarchy menu keybindings --print` for conflicts first. The plugin does not install global shortcuts automatically. Add this to `~/.config/hypr/bindings.lua` alongside your existing Omarchy bindings:
 
+```lua
+o.bind("SUPER + ALT + T", "CalDAV Tasks", "omarchy-shell jeridf.caldav-tasks toggle")
 ```
-bindd = SUPER SHIFT, T, Tasks, exec, omarchy-shell jeridf.caldav-tasks toggle
-```
+
+Press `q` in the panel for quick capture. To open capture directly instead, replace `toggle` with `capture` in the binding.
+
+## Search and categories
+
+Press `/` to search the active view by title, notes or category. Search ignores case and accents. Combine terms with spaces, e.g. `revision #investigación`. Enter keeps the filter and returns to the list. Esc clears the search and restores the previous selection.
+
+Edit comma-separated categories in the Omarchy form. Escape a literal comma as `\,` and a backslash as `\\`. Quick capture also accepts trailing tags, e.g. `Revisar mañana #docencia !alta`.
+
+## Quick capture
+
+Press `q` in the list or run `omarchy-shell jeridf.caldav-tasks capture`. Check the preview, then Enter saves or Esc cancels. Try `Grade papers today at 16:00 !high` or `Revisar mañana a las 14:00 !alta`. The connector (`at`, `a la`, `a las`) is optional. The preview starts with the due date or “No due date”. If a date and time such as `today at 16:30` remain unparsed, capture stops rather than saving an undated task. Use a trailing date, optional 24-hour time and priority (`!high`, `!medium`, `!low` or `!alta`, `!media`, `!baja`). A time without a date stays literal. The regular `add` form never parses the title.
 
 ## Subtasks
 
@@ -188,10 +202,12 @@ Network: HTTPS to the configured collection only, 20 s timeout, 8 MiB response c
 | "Task list not found" | The address is not a task list. `Find my task lists` on the same server shows what is there. |
 | The count is right, the list is empty | Only completed tasks are left; press `d`. |
 | Two-factor login | Most servers want an app password for CalDAV (iCloud: account.apple.com → App-Specific Passwords). |
-| A task changed meanwhile | Review the draft against the server. Press 1–4 to keep individual edits (title, due, priority, notes), Enter to return to the form, then save. Esc discards. |
+| A task changed meanwhile | Review the draft against the server. In Omarchy press 1–5 to keep individual edits (title, due, priority, notes, categories); Mirador supports 1–4, Enter to return to the form, then save. Esc discards. |
 | The panel does nothing after an update | `omarchy restart shell`. |
 
 ### Safe editing
+
+The panel and bar tooltip show the last successful sync. A stale badge means counts may be outdated. Refresh with `r` before writing; reconnecting only reads the list, never replays an uncertain write.
 
 Both editors require strong ETags for changes to existing tasks. Only edited fields are submitted. Clipped text cannot be replaced. If the task disappears or cannot be verified, keep a copy of your draft before leaving the form.
 
@@ -212,7 +228,7 @@ Nothing breaks in between: with no settings file, the helper still reads the 2.x
 ## Limits
 
 - Recurring tasks (RRULE) are toggled as a single item; no next-occurrence rollover.
-- Categories and start dates are kept but not shown or edited.
+- Start dates are kept but not shown or edited.
 - One task list per widget. No multiple accounts.
 - calinator shows the mirror as events: no completing a task from there, and undated tasks do not appear.
 
@@ -223,6 +239,7 @@ Nothing breaks in between: with no settings file, the helper still reads the 2.x
 ```bash
 node tests/model.test.mjs
 python3 -I tests/ics_test.py
+python3 -I tests/dav_test.py
 python3 -I tests/config_test.py
 python3 -I tests/mirador_panel_test.py
 python3 -I tests/calinator_mirror_test.py

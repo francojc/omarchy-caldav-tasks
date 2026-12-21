@@ -28,6 +28,7 @@ jobs:
         run: |
           node tests/model.test.mjs
           python3 -I tests/ics_test.py
+          python3 -I tests/dav_test.py
           python3 -I tests/config_test.py
           python3 -I tests/mirador_panel_test.py
           python3 -I tests/calinator_mirror_test.py

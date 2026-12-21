@@ -34,7 +34,9 @@ for name in ("create", "update"):
     p.add_argument("--href")
     p.add_argument("--etag")
     p.add_argument("--summary")
+    p.add_argument("--tomorrow", action="store_true")
     p.add_argument("--description")
+    p.add_argument("--categories")
     p.add_argument("--due")
     p.add_argument("--priority")
     if name == "create":
@@ -118,6 +120,7 @@ if a.cmd == "create":
         print(json.dumps({"ok": False, "kind": "input", "error": "The parent task is not in this list any more"}))
         sys.exit(1)
     tasks.append({"etag": '"fake"', "href": "/caldav/MzU/%s.ics" % u, "uid": u, "parentUid": a.parent or "", "summary": a.summary,
+                  "categories": json.loads(a.categories or "[]"),
                   "description": a.description or "", "done": False,
                   "priority": int(a.priority or 0), "dueDate": due(a.due), "dueTime": "",
                   "dueEpoch": 0, "dueAllDay": True, "hasRecurrence": False})
@@ -126,10 +129,12 @@ elif a.cmd == "update":
     for key in ("summary", "description"):
         if getattr(a, key) is not None:
             t[key] = getattr(a, key)
+    if a.categories is not None:
+        t["categories"] = json.loads(a.categories)
     if a.priority is not None:
         t["priority"] = int(a.priority or 0)
-    if a.due is not None:
-        t["dueDate"] = due(a.due)
+    if a.tomorrow or a.due is not None:
+        t["dueDate"] = due("tomorrow" if a.tomorrow else a.due)
 elif a.cmd == "toggle":
     t = find(a.href)
     t["done"] = not t["done"]

@@ -374,7 +374,9 @@ class Dav:
             if writing and e.code < 500:
                 self.writing = False
             if e.code in ok:
-                return e.code, dict(e.headers), e.read(MAX_BODY)
+                with e:
+                    return e.code, dict(e.headers), e.read(MAX_BODY)
+            e.close()
             if e.code in (401, 403):
                 raise Fail("auth", "The server rejected the credentials (HTTP %d)" % e.code)
             if e.code == 412:
@@ -520,9 +522,37 @@ def clean_priority(p):
     return n
 
 
+def category_values(value):
+    """Split on unescaped commas before decoding RFC 5545 TEXT."""
+    start = 0
+    escaped = False
+    for i, char in enumerate(value):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == ",":
+            yield unescape(value[start:i])
+            start = i + 1
+    yield unescape(value[start:])
+
+
+def category_line(raw):
+    try:
+        items = json.loads(raw)
+        if isinstance(items, list) and len(items) <= 64 and all(
+                isinstance(s, str) and 0 < len(s) <= 128 and not any(ord(c) < 32 for c in s)
+                for s in items):
+            return "CATEGORIES:" + ",".join(map(escape, items)) if items else None
+    except (ValueError, RecursionError):
+        pass
+    raise Fail("input", "Use up to 64 categories of 1–128 characters")
+
+
 def task_from_ics(href, etag, ics):
     lines = unfold(ics)
     inside, depth, props, related = False, 0, {}, []
+    categories, clipped = [], False
     for line in lines:
         if line == "BEGIN:VTODO" and not inside:
             inside = True
@@ -540,6 +570,14 @@ def task_from_ics(href, etag, ics):
         if depth:
             continue
         name, params, value = split_prop(line)
+        if name == "CATEGORIES":
+            for item in category_values(value):
+                if not item:
+                    continue
+                if len(categories) >= 64 or len(item) > 128 or any(ord(c) < 32 for c in item):
+                    clipped = True
+                else:
+                    categories.append(item)
         if name == "RELATED-TO":
             related.append((param(params, "RELTYPE").upper() or "PARENT", value.strip()))
         props.setdefault(name, (params, value))
@@ -560,6 +598,7 @@ def task_from_ics(href, etag, ics):
         "uid": props.get("UID", ("", ""))[1][:200],
         "summary": summary[:MAX_SUMMARY],
         "description": desc[:MAX_DESCRIPTION],
+        "categories": categories, "categoriesClipped": clipped,
         "summaryClipped": len(summary) > MAX_SUMMARY,
         "descriptionClipped": len(desc) > MAX_DESCRIPTION,
         "status": status if status in ("NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED") else "NEEDS-ACTION",
@@ -569,7 +608,7 @@ def task_from_ics(href, etag, ics):
         "dueTime": parsed[1] if parsed else "",
         "dueEpoch": parsed[2] if parsed else 0,
         "dueAllDay": parsed[3] if parsed else False,
-        "hasRecurrence": "RRULE" in props,
+        "hasRecurrence": any(k in props for k in ("RRULE", "RDATE", "RECURRENCE-ID")),
         # RFC 5545: RELTYPE defaults to PARENT. Tasks.org writes it bare.
         "parentUid": next((v for k, v in related if k == "PARENT" and v), "")[:200],
         # Reverse links (rare); list_tasks folds them into the child's
@@ -715,6 +754,10 @@ def create_task(dav, a):
         lines.append("%s:%s" % due)
     if prio:
         lines.append("PRIORITY:%d" % prio)
+    if getattr(a, "categories", None) is not None:
+        line = category_line(a.categories)
+        if line:
+            lines.append(line)
     if parent:
         lines.append("RELATED-TO;RELTYPE=PARENT:" + escape(parent))
     lines += ["END:VTODO", "END:VCALENDAR"]
@@ -722,8 +765,27 @@ def create_task(dav, a):
     put(dav, dav.path + uid + ".ics", ics, create=True)
 
 
+def tomorrow_due(task, today):
+    if task["done"] or task["hasRecurrence"]:
+        raise Fail("input", "Only open, non-recurring tasks can move to tomorrow")
+    date = today + dt.timedelta(days=1)
+    if not task["dueTime"]:
+        return "DUE;VALUE=DATE", date.strftime("%Y%m%d")
+    # A calendar day, not 86400 seconds: keep local clock time across DST.
+    wall = dt.datetime.combine(date, dt.time.fromisoformat(task["dueTime"]))
+    local = wall.astimezone()
+    if dt.datetime.fromtimestamp(local.timestamp()) != wall:
+        raise Fail("input", "That time does not exist tomorrow. Choose a time in the editor.")
+    return "DUE", utc_stamp(local.astimezone(dt.timezone.utc))
+
+
 def update_task(dav, a):
-    if all(value is None for value in (a.summary, a.description, a.due, a.priority)):
+    categories = getattr(a, "categories", None)
+    tomorrow = getattr(a, "tomorrow", False)
+    other_fields = any(v is not None for v in (a.summary, a.description, a.due, a.priority, categories))
+    if tomorrow and other_fields:
+        raise Fail("input", "Use --tomorrow by itself")
+    if not tomorrow and not other_fields:
         return False
     ics, etag = checked_fetch(dav, a.href, a.etag)
     task = task_from_ics(a.href, etag, ics)
@@ -733,6 +795,10 @@ def update_task(dav, a):
     now = utc_stamp()
     changes = {"DTSTAMP": "DTSTAMP:" + now, "LAST-MODIFIED": "LAST-MODIFIED:" + now}
     remove = []
+    if categories is not None:
+        if task["categoriesClipped"]:
+            raise Fail("input", "Cannot replace truncated categories")
+        changes["CATEGORIES"] = category_line(categories)
     if a.summary is not None:
         summary = clean_text(a.summary, MAX_SUMMARY, "Title")
         if not summary:
@@ -744,14 +810,20 @@ def update_task(dav, a):
             changes["DESCRIPTION"] = "DESCRIPTION:" + escape(desc)
         else:
             remove.append("DESCRIPTION")
-    if a.due is not None:
-        due = parse_due_input(a.due)
+    if tomorrow or a.due is not None:
+        due = tomorrow_due(task, dt.date.today()) if tomorrow else parse_due_input(a.due)
         if due:
             changes["DUE"] = "%s:%s" % due
             # RFC 5545: DTSTART must not be after DUE. Drop a start that would be.
             for line in unfold(ics):
                 n, p, v = split_prop(line)
                 if n == "DTSTART":
+                    if tomorrow:
+                        start_date = parse_ical_date(p, v)
+                        end_date = parse_ical_date(*due)
+                        if not start_date or not end_date or start_date[2] > end_date[2]:
+                            raise Fail("input", "Check the start date before moving this task")
+                        break
                     start = re.sub(r"\D", "", v)[:8]
                     if start and start > re.sub(r"\D", "", due[1])[:8]:
                         remove.append("DTSTART")
@@ -1458,8 +1530,10 @@ def build_parser():
         if name == "update":
             p.add_argument("--href", required=True)
             p.add_argument("--etag", required=True)
+            p.add_argument("--tomorrow", action="store_true", help="move due date to tomorrow, preserving local time")
         p.add_argument("--summary", required=(name == "create"))
         p.add_argument("--description")
+        p.add_argument("--categories", help="JSON array of category names; [] clears")
         p.add_argument("--due")
         p.add_argument("--priority")
         if name == "create":

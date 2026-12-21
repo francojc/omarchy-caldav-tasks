@@ -40,7 +40,7 @@ BarWidget {
   readonly property bool notConnected: !!panel && !panel.loaded && panel.errorKind === "setup"
   readonly property string icon: panel && panel.authFailed ? "󱦃"
     : root.notConnected ? "󰒓"
-    : panel && panel.errorText !== "" && !panel.loaded ? "󰧠"
+    : panel && (panel.stale || (panel.errorText !== "" && !panel.loaded)) ? "󰧠"
     : "󰝖"
 
   implicitWidth: button.implicitWidth
@@ -71,6 +71,7 @@ BarWidget {
     function hide(): void { root.close() }
     function toggle(): void { root.togglePanel() }
     function refresh(): void { root.broadcast("refresh") }
+    function capture(): void { if (root.panel) root.panel.startCapture() }
     function add(): void { root.open(); if (root.panel) root.panel.startCreate() }
   }
 
@@ -82,7 +83,8 @@ BarWidget {
       ? root.icon + " " + I18n.formatNumber(root.badgeCount)
       : root.icon
     active: !!root.panel && root.panel.overdueCount > 0
-    tooltipText: !root.panel ? ""
+    tooltipText: summary + (root.panel && root.panel.syncLabel ? "\n" + root.panel.syncLabel : "")
+    readonly property string summary: !root.panel ? ""
       : root.panel.authFailed ? strings.t("bar.tooltipAuth")
       : root.notConnected ? strings.t("bar.tooltipSetup")
       : root.panel.errorText !== "" && !root.panel.loaded ? strings.t("bar.tooltipServer")

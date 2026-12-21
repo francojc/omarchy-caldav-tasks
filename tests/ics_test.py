@@ -446,6 +446,60 @@ class Operations(unittest.TestCase):
         self.assertIn("TRIGGER:-PT15M", lines_of(ics))
         self.assertIn("CATEGORIES:work,teaching", vtodo_props(ics))
 
+    def test_categories_escaped_repeated_and_cleared(self):
+        import json
+        categories = ["research, design", "a;b", "c\\", "ñ"]
+        line = m.category_line(json.dumps(categories))
+        self.assertEqual(list(m.category_values(line.split(":", 1)[1])), categories)
+        sample = SAMPLE.replace("CATEGORIES:work,teaching", "CATEGORIES:work,teaching\r\n" + line)
+        self.assertEqual(m.task_from_ics(HREF, "", sample)["categories"], ["work", "teaching"] + categories)
+        with FakeServer(sample) as s:
+            m.update_task(None, args(categories=json.dumps(categories)))
+            updated = s.puts[0][1]
+            self.assertEqual(m.task_from_ics(HREF, "", updated)["categories"], categories)
+            self.assertIn("PRIORITY:5", updated)
+            self.assertIn("BEGIN:VALARM", updated)
+            m.update_task(None, args(categories="[]"))
+            self.assertNotIn("CATEGORIES", s.puts[-1][1])
+            m.update_task(None, args(summary="New"))
+            self.assertEqual(s.puts[-1][1].count("CATEGORIES:"), 2)
+        with self.assertRaises(m.Fail):
+            m.category_line('["x\\r\\nSTATUS:COMPLETED"]')
+
+    def test_capture_with_due_and_category(self):
+        with Store({}) as st:
+            m.create_task(st, args(summary="Call", due="2026-12-21 16:30", categories='["personal"]'))
+            saved = next(iter(st.tasks().values()))
+            self.assertEqual((saved["summary"], saved["dueDate"], saved["dueTime"], saved["categories"]),
+                             ("Call", "2026-12-21", "16:30", ["personal"]))
+
+    def test_tomorrow_month_rollover_and_dst(self):
+        task = m.task_from_ics(HREF, "", SAMPLE)
+        self.assertEqual(m.tomorrow_due(task, dt.date(2026, 12, 31)), ("DUE;VALUE=DATE", "20270101"))
+        task["dueTime"] = "14:30"
+        for today, expected in [(dt.date(2026, 3, 28), "20260329T123000Z"),
+                                (dt.date(2026, 10, 24), "20261025T133000Z")]:
+            self.assertEqual(m.tomorrow_due(task, today), ("DUE", expected))
+        task["dueTime"] = "02:30"
+        with self.assertRaises(m.Fail):
+            m.tomorrow_due(task, dt.date(2026, 3, 28))
+
+    def test_tomorrow_guard_and_due_only_write(self):
+        original = vtodo("x", "Undated", ["PRIORITY:3", "CATEGORIES:a,b"])
+        with FakeServer(original) as s:
+            with self.assertRaises(m.Fail):
+                m.update_task(None, args(tomorrow=True, etag='"old"'))
+            self.assertFalse(s.puts)
+            m.update_task(None, args(tomorrow=True))
+            lines = vtodo_props(s.puts[0][1])
+            self.assertIn("DUE;VALUE=DATE:" + (dt.date.today() + dt.timedelta(days=1)).strftime("%Y%m%d"), lines)
+            self.assertIn("PRIORITY:3", lines)
+            self.assertIn("CATEGORIES:a,b", lines)
+        for extra in (["RRULE:FREQ=WEEKLY"], ["RDATE:20261012"], ["DTSTART;VALUE=DATE:29990101"]):
+            with FakeServer(vtodo("x", "Skip", extra)) as s, self.assertRaises(m.Fail):
+                m.update_task(None, args(tomorrow=True))
+            self.assertFalse(s.puts)
+
     def test_update_clears_fields(self):
         with FakeServer(SAMPLE) as s:
             m.update_task(None, args(description="", due="", priority=""))

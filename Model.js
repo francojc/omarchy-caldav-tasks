@@ -39,6 +39,8 @@ function sanitizeTasks(raw) {
     out.push({
       href: href,
       etag: typeof t.etag === "string" && /^"[!#-~]{0,510}"$/.test(t.etag) ? t.etag : "",
+      categories: Array.isArray(t.categories) ? t.categories.slice(0, 64).map(function(s) { return str(s, 256) }) : [],
+      categoriesClipped: !!t.categoriesClipped,
       summaryClipped: !!t.summaryClipped || String(t.summary || "").length > 500,
       descriptionClipped: !!t.descriptionClipped || String(t.description || "").length > 8000,
       summary: str(t.summary, 500),
@@ -224,6 +226,11 @@ function cascadeScope(tasks, task) {
   return JSON.stringify(scope)
 }
 
+function tomorrowArgs(task) {
+  if (!task || task.done || task.hasRecurrence || !task.etag) return []
+  return ["update", "--href", task.href, "--etag", task.etag, "--tomorrow"]
+}
+
 function toggleArgs(task, withChildren) {
   var a = ["toggle", "--href", task.href, "--etag", task.etag]
   if (withChildren) a.push("--children")
@@ -239,6 +246,57 @@ function deleteArgs(task, cascade) {
 function visibleTasks(tasks, showDone) {
   var sorted = sortTasks(tasks)
   return showDone ? sorted : sorted.filter(function(t) { return !t.done })
+}
+
+// Focused views bypass folds. Parents are context, not extra selectable rows.
+function flatRows(tasks, matches) {
+  var parents = Object.create(null)
+  tasks.forEach(function(t) { if (t.uid) parents[t.uid] = t })
+  return matches.map(function(t) {
+    var parent = parents[t.parentUid]
+    return { task: t, depth: 0, childCount: 0, childDone: 0, hasChildren: false,
+             collapsed: false, context: parent && parent !== t ? parent.summary : "" }
+  })
+}
+
+function foldedText(value) {
+  return String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+}
+
+function viewRows(tasks, today, showDone, collapsed, now, query) {
+  var words = foldedText(query).trim()
+  if (!words) return today ? todayRows(tasks, now) : treeRows(tasks, showDone, collapsed)
+  var terms = words.split(/\s+/)
+  var rows = today ? todayRows(tasks, now) : flatRows(tasks, sortTasks(tasks.filter(function(t) {
+    return showDone || !t.done
+  })))
+  return rows.filter(function(row) {
+    var t = row.task
+    var tags = (t.categories || []).map(foldedText)
+    var body = foldedText(t.summary + "\n" + t.description) + "\n" + tags.join("\n")
+    return terms.every(function(term) {
+      return term[0] === "#" ? tags.indexOf(term.slice(1)) >= 0 : body.indexOf(term) >= 0
+    })
+  })
+}
+
+function selectionIndex(rows, href, fallback) {
+  for (var i = 0; i < rows.length; i++) if (rows[i].task.href === href) return i
+  return clampIndex(fallback, rows.length)
+}
+
+function todayRows(tasks, now) {
+  var late = [], today = []
+  tasks.forEach(function(t) {
+    if (t.done) return
+    var state = dueState(t, now)
+    if (state === "overdue") late.push(t)
+    else if (state === "today") today.push(t)
+  })
+  return flatRows(tasks, sortTasks(late).concat(sortTasks(today))).map(function(row, i) {
+    row.group = i < late.length ? "overdue" : "today"
+    return row
+  })
 }
 
 function counts(tasks, now) {
@@ -274,6 +332,24 @@ function dueInputValid(text) {
   return true
 }
 
+function categoryText(items) {
+  return (items || []).map(function(s) { return s.replace(/[\\,]/g, "\\$&") }).join(", ")
+}
+
+function parseCategories(text) {
+  var items = [], part = ""
+  for (var i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && (text[i+1] === "," || text[i+1] === "\\")) part += text[++i]
+    else if (text[i] !== ",") part += text[i]
+    else {
+      if (part.trim()) items.push(part.trim())
+      part = ""
+    }
+  }
+  if (part.trim()) items.push(part.trim())
+  return items
+}
+
 // Arguments after the global flags for a save from the form. Every value is
 // its own argv entry: nothing here goes through a shell.
 function saveArgs(href, form, parentUid, original) {
@@ -286,20 +362,69 @@ function saveArgs(href, form, parentUid, original) {
   if (!old || (!old.descriptionClipped && notes !== old.description)) args.push("--description", notes)
   if (!old || due !== dueInput(old)) args.push("--due", due)
   if (!old || form.priorityLevel !== priorityLevel(old.priority)) args.push("--priority", String(priorityValue(form.priorityLevel)))
+  if (form.categories !== undefined && !(old && old.categoriesClipped)
+      && form.categories !== categoryText(old && old.categories))
+    args.push("--categories", JSON.stringify(parseCategories(form.categories)))
   if (old && args.length === 5) return []
   if (!href && parentUid) args.push("--parent", String(parentUid))
   return args
 }
 
+// Distinguish an intentional plain title from a missed scheduling phrase.
+function missedSchedule(text, parsed) {
+  return !parsed.due && /(?:^|\s)(?:today|tomorrow|hoy|ma[ñn]ana|\d{4}-\d{1,2}-\d{1,2}|\+\d+d?)\s+(?:(?:at|a\s+las?)\s+)?\d{1,2}:\d{2}/i.test(text)
+}
+
+// Only unambiguous suffixes are metadata. Preserve the literal title otherwise.
+function capture(text, now) {
+  var title = String(text || "").trim()
+  var literal = {summary: title, due: "", priorityLevel: "none"}
+  var levels = {"!high":"high", "!alta":"high", "!medium":"medium", "!media":"medium",
+                "!low":"low", "!baja":"low"}
+  var days = {today:0, hoy:0, tomorrow:1, "mañana":1, manana:1}
+  var day = "", time = "", level = "", tags = []
+  while (title) {
+    var match = /(?:^|\s)(\S+)$/.exec(title)
+    var token = match[1].toLowerCase()
+    if (/^#[^\s,#\\]+$/.test(token)) {
+      tags.unshift(match[1].slice(1))
+    } else if (Object.prototype.hasOwnProperty.call(levels, token)) {
+      if (level) return literal
+      level = levels[token]
+    } else if (/^\d{1,2}:\d\d$/.test(token)) {
+      if (time || day) return literal
+      time = token
+      // Consume a connector only between a recognized date and this time.
+      var prefix = title.slice(0, match.index).trim()
+      var connector = /(\S+)\s+(?:at|a\s+las?)$/i.exec(prefix)
+      if (connector && dueInputValid(connector[1])) {
+        title = prefix.slice(0, connector.index + connector[1].length)
+        continue
+      }
+    } else if (dueInputValid(token)) {
+      if (day) return literal
+      if (/^\d{4}-/.test(token)) day = token
+      else {
+        var delta = token[0] === "+" ? parseInt(token.slice(1), 10) : days[token]
+        day = dateKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() + delta))
+      }
+    } else break
+    title = title.slice(0, match.index).trim()
+  }
+  var due = day + (time ? " " + time : "")
+  if (!title || (time && !day) || !dueInputValid(due)) return literal
+  return {summary: title, due: due, priorityLevel: level || "none", categories: categoryText(tags)}
+}
+
 function formValues(task) {
-  return [task.summary, dueInput(task), priorityLevel(task.priority), task.description]
+  return [task.summary, dueInput(task), priorityLevel(task.priority), task.description, categoryText(task.categories)]
 }
 
 function reviewFields(old, draft, fresh) {
   var before = formValues(old)
   var server = formValues(fresh)
   return draft.map(function(value, i) {
-    var clipped = i === 0 ? fresh.summaryClipped : i === 3 && fresh.descriptionClipped
+    var clipped = i === 0 ? fresh.summaryClipped : i === 3 ? fresh.descriptionClipped : i === 4 && fresh.categoriesClipped
     return { draft: value, server: server[i], clipped: !!clipped,
              editable: !clipped && value !== before[i] && value !== server[i] }
   })
