@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 3.1.0 – 2026-12-21
+
+### Added
+
+- Switch between All and Today with `v`. See the last successful sync and stale status in the panel and bar tooltip.
+- Open bilingual quick capture with `q` or the `capture` IPC action. Preview due dates, priorities and tags before saving. Recognize “today at 16:30” and “hoy a las 16:30” and flag unparsed scheduling phrases.
+- Search with `/`, filter by `#category`, and edit CalDAV categories in Omarchy. Press `t` to move an open, non-recurring task to tomorrow while keeping its local time.
+- Exercise conflicts, timeouts and lost write responses against a local DAV server in CI.
 
 ### Fixed
 
