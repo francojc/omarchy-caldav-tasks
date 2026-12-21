@@ -31,9 +31,9 @@ ask for the GPG passphrase. Exit status is 0 only when every check passes.
 Usage:
   caldav-tasks [--config FILE] [--url URL] [--username U] [--auth SRC] list
   caldav-tasks ... create  --summary S [--description D] [--due DUE] [--priority N] [--parent UID]
-  caldav-tasks ... update  --href H [--summary S] [--description D] [--due DUE] [--priority N]
-  caldav-tasks ... toggle  --href H [--children]
-  caldav-tasks ... delete  --href H [--cascade]
+  caldav-tasks ... update  --href H --etag TAG [--summary S] [--description D] [--due DUE] [--priority N]
+  caldav-tasks ... toggle  --href H --etag TAG [--children]
+  caldav-tasks ... delete  --href H --etag TAG [--cascade]
   caldav-tasks ... lists                 find the server's task lists
   caldav-tasks ... export  --to DIR [--include-completed]
                                          write tasks as .ics for a calendar app
@@ -349,6 +349,7 @@ class Dav:
         self.path = parts.path
         token = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
         self.auth = "Basic " + token
+        self.writing = False
 
     def request(self, method, url, body=None, headers=None, ok=(200, 201, 204, 207)):
         req = urllib.request.Request(url, data=body, method=method)
@@ -356,19 +357,28 @@ class Dav:
         req.add_header("User-Agent", "omarchy-caldav-tasks/2.0")
         for k, v in (headers or {}).items():
             req.add_header(k, v)
+        writing = method in ("PUT", "DELETE")
+        if writing:
+            self.writing = True
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
                 data = resp.read(MAX_BODY + 1)
                 if len(data) > MAX_BODY:
                     raise Fail("server", "Response too large")
+                if writing:
+                    if resp.status not in (200, 201, 204):
+                        raise Fail("server", "Unexpected write response")
+                    self.writing = False
                 return resp.status, dict(resp.headers), data
         except urllib.error.HTTPError as e:
+            if writing and e.code < 500:
+                self.writing = False
             if e.code in ok:
                 return e.code, dict(e.headers), e.read(MAX_BODY)
             if e.code in (401, 403):
                 raise Fail("auth", "The server rejected the credentials (HTTP %d)" % e.code)
             if e.code == 412:
-                raise Fail("conflict", "Task changed on the server; refreshed, try again")
+                raise Fail("conflict", "Task changed on the server")
             if e.code == 404:
                 raise Fail("conflict", "Task no longer exists on the server")
             raise Fail("server", "Server error (HTTP %d)" % e.code)
@@ -542,14 +552,16 @@ def task_from_ics(href, etag, ics):
         priority = int(props.get("PRIORITY", ("", "0"))[1] or 0)
     except ValueError:
         priority = 0
-    summary = unescape(props.get("SUMMARY", ("", ""))[1])[:MAX_SUMMARY]
-    desc = unescape(props.get("DESCRIPTION", ("", ""))[1])[:MAX_DESCRIPTION]
+    summary = unescape(props.get("SUMMARY", ("", ""))[1])
+    desc = unescape(props.get("DESCRIPTION", ("", ""))[1])
     return {
         "href": href,
         "etag": etag or "",
         "uid": props.get("UID", ("", ""))[1][:200],
-        "summary": summary,
-        "description": desc,
+        "summary": summary[:MAX_SUMMARY],
+        "description": desc[:MAX_DESCRIPTION],
+        "summaryClipped": len(summary) > MAX_SUMMARY,
+        "descriptionClipped": len(desc) > MAX_DESCRIPTION,
         "status": status if status in ("NEEDS-ACTION", "IN-PROCESS", "COMPLETED", "CANCELLED") else "NEEDS-ACTION",
         "done": status in ("COMPLETED", "CANCELLED"),
         "priority": max(0, min(9, priority)),
@@ -634,8 +646,8 @@ def list_tasks(dav):
         task = task_from_ics(href, (etag_el.text or "").strip() if etag_el is not None else "", data_el.text)
         if task:
             tasks.append(task)
-        if len(tasks) >= MAX_TASKS:
-            break
+        if len(tasks) > MAX_TASKS:
+            raise Fail("server", "Over 1000 tasks; cannot safely load the full list")
     return link_children(tasks)
 
 
@@ -650,11 +662,18 @@ def link_children(tasks):
     return tasks
 
 
-def quoted(etag):
-    etag = (etag or "").strip()
-    if not etag:
-        return ""
-    return etag if etag.startswith(('"', 'W/"')) else '"%s"' % etag
+def strong_tag(tag):
+    if not isinstance(tag, str) or not re.fullmatch(r'"[!#-~]{0,510}"', tag):
+        raise Fail("conflict", "A strong ETag is required. Refresh before editing.")
+    return tag
+
+
+def checked_fetch(dav, href, expected):
+    expected = strong_tag(expected)
+    ics, tag = fetch(dav, href)
+    if strong_tag(tag) != expected:
+        raise Fail("conflict", "Task changed on the server")
+    return ics, expected
 
 
 def fetch(dav, href):
@@ -667,8 +686,8 @@ def put(dav, href, ics, etag=None, create=False):
     headers = {"Content-Type": "text/calendar; charset=utf-8"}
     if create:
         headers["If-None-Match"] = "*"
-    elif etag:
-        headers["If-Match"] = quoted(etag)
+    else:
+        headers["If-Match"] = strong_tag(etag)
     dav.request("PUT", dav.href_url(href), ics.encode("utf-8"), headers)
 
 
@@ -704,7 +723,13 @@ def create_task(dav, a):
 
 
 def update_task(dav, a):
-    ics, etag = fetch(dav, a.href)
+    if all(value is None for value in (a.summary, a.description, a.due, a.priority)):
+        return False
+    ics, etag = checked_fetch(dav, a.href, a.etag)
+    task = task_from_ics(a.href, etag, ics)
+    if not task or any(value is not None and task[key + "Clipped"]
+                       for key, value in (("summary", a.summary), ("description", a.description))):
+        raise Fail("input", "Cannot replace truncated text")
     now = utc_stamp()
     changes = {"DTSTAMP": "DTSTAMP:" + now, "LAST-MODIFIED": "LAST-MODIFIED:" + now}
     remove = []
@@ -764,10 +789,12 @@ def descendants(tasks, uid):
     return out
 
 
-def set_done(dav, href, done=None):
+def set_done(dav, href, expected, done=None):
     """Complete or reopen one task (done=None flips it). Returns the new state."""
-    ics, etag = fetch(dav, href)
-    task = task_from_ics(href, etag, ics) or {}
+    ics, etag = checked_fetch(dav, href, expected)
+    task = task_from_ics(href, etag, ics)
+    if not task:
+        raise Fail("conflict", "Task no longer readable")
     if done is None:
         done = not task.get("done")
     elif done == task.get("done"):
@@ -787,35 +814,55 @@ def set_done(dav, href, done=None):
     return done
 
 
+def read_scope():
+    raw = sys.stdin.buffer.read(2_097_153)
+    try:
+        if len(raw) <= 2_097_152:
+            scope = json.loads(raw)
+            if isinstance(scope, dict) and len(scope) <= MAX_TASKS:
+                return scope
+    except (ValueError, RecursionError):
+        pass
+    raise Fail("input", "Invalid cascade snapshot")
+
+
+def preflight(dav, a):
+    scope = a.scope if hasattr(a, "scope") else read_scope()
+    tasks = list_tasks(dav)
+    parent = next((t for t in tasks if t["href"] == a.href), None)
+    if (not parent or not parent["uid"] or strong_tag(parent["etag"]) != strong_tag(a.etag)
+            or len({t["uid"] for t in tasks}) != len(tasks)):
+        raise Fail("conflict", "Task changed or hierarchy is ambiguous")
+    children = descendants(tasks, parent["uid"])
+    versions = {t["href"]: strong_tag(t["etag"]) for t in children}
+    if versions != scope or len(versions) != len(children):
+        raise Fail("conflict", "Subtasks changed. Review and confirm again.")
+    return parent, children
+
+
 def toggle_task(dav, a):
-    done = set_done(dav, a.href)
-    # --children: completing also completes the open subtasks. Reopening
-    # never cascades.
-    if done and getattr(a, "children", False):
-        uid = (task_from_ics(a.href, "", fetch(dav, a.href)[0]) or {}).get("uid")
-        if uid:
-            for t in descendants(list_tasks(dav), uid):
+    if getattr(a, "children", False):
+        parent, children = preflight(dav, a)
+        if not parent["done"]:
+            for t in children:
                 if not t["done"]:
-                    set_done(dav, t["href"], True)
+                    set_done(dav, t["href"], t["etag"], True)
+                    a.confirmed = getattr(a, "confirmed", 0) + 1
+    set_done(dav, a.href, a.etag)
 
 
-def delete_one(dav, href):
-    _, etag = fetch(dav, href)
-    headers = {"If-Match": quoted(etag)} if etag else {}
-    dav.request("DELETE", dav.href_url(href), None, headers)
+def delete_one(dav, href, expected):
+    # DELETE itself checks the original validator atomically.
+    dav.request("DELETE", dav.href_url(href), None, {"If-Match": strong_tag(expected)})
 
 
 def delete_task(dav, a):
-    # --cascade: subtasks go first, deepest first, so a failure part way
-    # never leaves a child pointing at a deleted parent. The first conflict
-    # stops the run; main() returns the fresh list with kind=conflict.
-    if getattr(a, "cascade", False):
-        ics, _ = fetch(dav, a.href)
-        uid = (task_from_ics(a.href, "", ics) or {}).get("uid")
-        if uid:
-            for t in descendants(list_tasks(dav), uid):
-                delete_one(dav, t["href"])
-    delete_one(dav, a.href)
+    if a.cascade:
+        _, children = preflight(dav, a)
+        for t in children:
+            delete_one(dav, t["href"], t["etag"])
+            a.confirmed = getattr(a, "confirmed", 0) + 1
+    delete_one(dav, a.href, a.etag)
 
 
 # ---- doctor ----------------------------------------------------------------
@@ -1410,6 +1457,7 @@ def build_parser():
         p = sub.add_parser(name)
         if name == "update":
             p.add_argument("--href", required=True)
+            p.add_argument("--etag", required=True)
         p.add_argument("--summary", required=(name == "create"))
         p.add_argument("--description")
         p.add_argument("--due")
@@ -1419,6 +1467,7 @@ def build_parser():
     for name in ("toggle", "delete"):
         p = sub.add_parser(name)
         p.add_argument("--href", required=True)
+        p.add_argument("--etag", required=True)
         if name == "toggle":
             p.add_argument("--children", action="store_true", help="when completing, complete open subtasks too")
         else:
@@ -1448,6 +1497,32 @@ def build_parser():
     return ap
 
 
+def operation_result(dav, a):
+    """Report writes independently of the subsequent REPORT, even on failure."""
+    a.confirmed = 0
+    result = {"ok": True, "refreshed": False, "unknown": False}
+    if a.cmd != "list":
+        try:
+            op = {"create": create_task, "update": update_task,
+                  "toggle": toggle_task, "delete": delete_task}[a.cmd]
+            if op(dav, a) is not False:
+                a.confirmed += 1
+        except Fail as error:
+            result.update(ok=False, kind=error.kind, error=str(error),
+                          unknown=getattr(dav, "writing", False))
+        except Exception:
+            result.update(ok=False, kind="server", error="Unexpected write failure", unknown=True)
+    result["confirmed"] = a.confirmed
+    try:
+        result.update(tasks=list_tasks(dav), refreshed=True)
+    except Exception as error:
+        reason = str(error) if isinstance(error, Fail) else "Cannot reload tasks"
+        result["refreshError"] = reason
+        if result["ok"]:
+            result.update(ok=False, kind=getattr(error, "kind", "server"), error=reason)
+    return result
+
+
 def main(argv):
     ap = build_parser()
     a = ap.parse_args(argv)
@@ -1474,20 +1549,9 @@ def main(argv):
     try:
         conn = resolve(a)
         dav = Dav(conn.url, conn.username, conn.password)
-        error = None
-        try:
-            {"list": lambda: None, "create": create_task, "update": update_task,
-             "toggle": toggle_task, "delete": delete_task}[a.cmd](*(() if a.cmd == "list" else (dav, a)))
-        except Fail as f:
-            if f.kind != "conflict":
-                raise
-            error = f
-        tasks = list_tasks(dav)
-        if error:
-            print(json.dumps({"ok": False, "kind": error.kind, "error": str(error), "tasks": tasks}))
-            return 1
-        print(json.dumps({"ok": True, "tasks": tasks}))
-        return 0
+        result = operation_result(dav, a)
+        print(json.dumps(result))
+        return 0 if result["ok"] else 1
     except Fail as f:
         print(json.dumps({"ok": False, "kind": f.kind, "error": str(f)}))
         return 1

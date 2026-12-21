@@ -1,4 +1,10 @@
 {
+  "form.review": "La tarea cambió. Pulsa 1–4 para conservar campos del borrador, Intro para revisar antes de guardar o Esc para descartar.",
+  "form.server": "Servidor:",
+  "form.draft": "Borrador:",
+  "form.copyOnly": "No se puede verificar la tarea. Copia el borrador antes de pulsar Esc para descartarlo.",
+  "form.clippedTitle": "Título (recortado, solo lectura)",
+  "form.clippedNotes": "Notas (recortadas, solo lectura)",
   "bar.tooltipOpen": {
     "one": "%1 tarea pendiente",
     "many": "%1 de tareas pendientes",
@@ -66,6 +72,9 @@
   "prio.high": "Alta",
   "prio.medium": "Media",
   "prio.low": "Baja",
+  "error.stale": "Actualiza (r) antes de hacer cambios.",
+  "error.progress": "Cambios confirmados: %1. Revisa la lista. %2",
+  "error.unknown": "Resultado incierto; cambios confirmados: %1. Verifica antes de reintentar. %2",
   "error.generic": "Algo falló al comunicarse con el servidor de tareas.",
   "error.timeout": "El servidor de tareas tardó demasiado en responder.",
   "setup.title": "Falta configuración",

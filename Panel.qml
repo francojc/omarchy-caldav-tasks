@@ -143,9 +143,16 @@ Panel {
   // ---- lifecycle ----------------------------------------------------------
   function open() {
     root.now = new Date()
-    root.mode = "list"
+    root.mode = (root.reviewTask || root.copyOnly || root.pendingKind === "save") ? "form" : "list"
     root.confirmHref = ""
     root.controller.show()
+    if (root.mode === "form") {
+      Qt.callLater(function() {
+        var c = panel.loadedContent
+        if (c) (root.reviewTask ? c.reviewBox : c.titleField).forceActiveFocus()
+      })
+      return
+    }
     // A fresh install has nowhere to connect yet: show the connection form
     // instead of an empty list, once per session. When the settings file has
     // not been read yet, wait for `config show` to answer first.
@@ -176,10 +183,18 @@ Panel {
   }
 
   // ---- helper process -----------------------------------------------------
-  function run(args, kind) {
-    if (helper.running) return false
+  property bool stale: false
+  property string pendingScope: ""
+  property string confirmScope: ""
+  property var confirmTask: null
+
+  function run(args, kind, scope) {
+    if (helper.running || root.busy) return false
+    if (root.stale && kind !== "list") { root.errorText = strings.t("error.stale"); return false }
     root.busy = true
     root.pendingKind = kind
+    root.pendingScope = scope || ""
+    helper.stdinEnabled = !!scope
     helper.command = baseArgs().concat(args)
     helper.running = true
     watchdog.restart()
@@ -188,7 +203,10 @@ Panel {
 
   function finish(text) {
     watchdog.stop()
+    if (!root.pendingKind) return
     var r = Model.parseResult(text)
+    var mutation = root.pendingKind !== "list"
+    root.stale = !r.tasks && (root.stale || r.kind !== "input")
     if (r.tasks) {
       root.tasks = r.tasks
       root.loaded = true
@@ -201,17 +219,37 @@ Panel {
       root.authFailed = false
       root.doctorReport = null
       if (root.pendingKind === "save") root.mode = "list"
-      // The tasks just came off the server; the mirror is one more step.
-      if (root.mirrorTasks && root.pendingKind === "list") runMirror()
+
     } else {
       root.authFailed = r.kind === "auth"
       root.errorKind = r.kind
       if (Model.needsDoctor(r.kind)) runDoctor()
       if (root.pendingKind === "save" && r.kind === "input") root.formError = r.error
       else root.errorText = r.error || strings.t("error.generic")
-      if (root.pendingKind === "save" && r.kind === "conflict") root.mode = "list"
+      if (mutation && (r.unknown !== false || r.confirmed > 0 || root.stale)) {
+        var status = r.unknown !== false ? "error.unknown" : "error.progress"
+        root.errorText = strings.t(status).arg(r.confirmed || 0).arg(root.errorText)
+        if (root.stale) root.errorText += " " + strings.t("error.stale")
+        if (root.pendingKind === "save") root.copyOnly = true
+      }
+      if (root.pendingKind === "save" && r.kind === "conflict") {
+        var fresh = r.tasks && taskByHref(root.editingHref)
+        if (!fresh || !fresh.etag || !originalTask || fresh.uid !== originalTask.uid) {
+          root.copyOnly = true
+          root.formError = strings.t("form.copyOnly")
+        } else {
+          root.reviewTask = fresh
+          root.keepDraft = [false, false, false, false]
+          root.errorText = ""
+          Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.reviewBox.forceActiveFocus() })
+        }
+      }
     }
+    if (root.mirrorTasks && (r.ok || r.confirmed > 0 || (r.unknown && r.tasks))) queueMirror()
     root.busy = false
+    if (root.pendingKind === "save" && !r.ok && !root.reviewTask) {
+      Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.titleField.forceActiveFocus() })
+    }
     root.pendingKind = ""
   }
 
@@ -485,13 +523,28 @@ Panel {
 
   function setMirror(on) {
     persistSetting("calinatorMirror", on === true)
-    if (on === true) runMirror()
-    else { root.mirrorNotice = ""; root.mirrorError = "" }
+    if (on === true) queueMirror()
+    else { root.mirrorQueued = false; mirrorDelay.stop(); root.mirrorNotice = ""; root.mirrorError = "" }
   }
 
-  // Writes the mirror folder calinator reads. One helper call, no watching.
+  property bool mirrorQueued: false
+
+  function queueMirror() {
+    root.mirrorQueued = true
+    if (!mirrorProc.running) mirrorDelay.restart()
+  }
+
+  Timer {
+    id: mirrorDelay
+    interval: 350
+    onTriggered: root.runMirror()
+  }
+
   function runMirror() {
-    if (mirrorProc.running || root.mirrorScript === "") return
+    mirrorDelay.stop()
+    root.mirrorQueued = false
+    if (!root.mirrorTasks || root.mirrorScript === "") return
+    if (mirrorProc.running) { root.mirrorQueued = true; return }
     root.mirrorNotice = ""
     root.mirrorError = ""
     mirrorProc.command = ["python3", "-I", root.mirrorScript]
@@ -499,6 +552,7 @@ Panel {
   }
 
   function finishMirror(text) {
+    if (!root.mirrorTasks) return
     var r = Model.parseMirror(text)
     if (r.ok) {
       root.mirrorError = ""
@@ -566,6 +620,7 @@ Panel {
 
   Process {
     id: mirrorProc
+    onExited: if (root.mirrorQueued && root.mirrorTasks) mirrorDelay.restart()
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.finishMirror(text)
@@ -606,6 +661,11 @@ Panel {
 
   Process {
     id: helper
+    onStarted: {
+      if (root.pendingScope) write(root.pendingScope)
+      stdinEnabled = false
+      root.pendingScope = ""
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.finish(text)
@@ -620,9 +680,8 @@ Panel {
     interval: 90000
     onTriggered: {
       if (!helper.running) return
+      root.finish(JSON.stringify({ ok: false, kind: "network", unknown: true, error: strings.t("error.timeout") }))
       helper.running = false
-      root.errorText = strings.t("error.timeout")
-      root.busy = false
     }
   }
 
@@ -658,6 +717,8 @@ Panel {
     if (!task || root.busy) return
     var open = task.done ? 0 : Model.openDescendantCount(tasks, task.uid)
     if (open > 0) {
+      root.confirmTask = task
+      root.confirmScope = Model.cascadeScope(tasks, task)
       root.confirmKind = "complete"
       root.confirmCount = open
       root.confirmHref = task.href
@@ -668,25 +729,8 @@ Panel {
   }
 
   function applyToggle(task, withChildren) {
-    // Flip it locally first so the click lands at once; the helper's list
-    // replaces this either way.
-    var also = {}
-    if (withChildren) {
-      var below = Model.descendants(tasks, task.uid)
-      for (var b = 0; b < below.length; b++) also[below[b].href] = true
-    }
-    var copy = []
-    for (var i = 0; i < tasks.length; i++) {
-      var t = tasks[i]
-      if (t.href === task.href || (also[t.href] && !t.done)) {
-        var flipped = {}
-        for (var k in t) flipped[k] = t[k]
-        flipped.done = t.href === task.href ? !t.done : true
-        copy.push(flipped)
-      } else copy.push(t)
-    }
-    root.tasks = copy
-    run(Model.toggleArgs(task, withChildren), "toggle")
+    // Only display confirmed server state, including after partial cascades.
+    run(Model.toggleArgs(task, withChildren), "toggle", withChildren ? root.confirmScope : "")
   }
 
   function taskByHref(href) {
@@ -697,6 +741,8 @@ Panel {
   // Deleting a parent takes its subtasks with it, as Tasks.org does.
   function askDelete(task) {
     if (!task || root.busy) return
+    root.confirmTask = task
+    root.confirmScope = Model.cascadeScope(tasks, task)
     root.confirmKind = "delete"
     root.confirmCount = Model.descendantCount(tasks, task.uid)
     root.confirmHref = task.href
@@ -707,19 +753,14 @@ Panel {
   // open subtasks; confirmOnlyParent() is n.
   function confirmDelete() {
     if (!root.confirmHref) return
-    var href = root.confirmHref
-    var kind = root.confirmKind
-    var count = root.confirmCount
     root.confirmHref = ""
-    if (kind === "complete") {
-      var t = taskByHref(href)
-      if (t) applyToggle(t, true)
-    } else run(Model.deleteArgs(href, count > 0), "delete")
+    if (root.confirmKind === "complete") applyToggle(root.confirmTask, true)
+    else run(Model.deleteArgs(root.confirmTask, true), "delete", root.confirmScope)
   }
 
   function confirmOnlyParent() {
     if (!root.confirmHref || root.confirmKind !== "complete") { cancelDelete(); return }
-    var t = taskByHref(root.confirmHref)
+    var t = root.confirmTask
     root.confirmHref = ""
     if (t) applyToggle(t, false)
   }
@@ -763,9 +804,32 @@ Panel {
     setCollapsed(parent.uid, false)
   }
 
+  property var originalTask: null
+  property var reviewTask: null
+  property var keepDraft: []
+  property bool copyOnly: false
+
+  function finishReview(fields) {
+    var c = panel.loadedContent
+    if (!c || !reviewTask) return
+    var values = fields.map(function(field, i) {
+      return field.editable && root.keepDraft[i] ? field.draft : field.server
+    })
+    root.originalTask = reviewTask
+    root.reviewTask = null
+    c.titleField.text = values[0]
+    c.dueField.text = values[1]
+    root.formPriority = values[2]
+    c.notesField.text = values[3]
+    c.titleField.forceActiveFocus()
+  }
+
   function openForm(task, parent) {
-    if (root.busy) return
+    if (root.busy || root.stale || root.reviewTask || root.copyOnly) return
     root.confirmHref = ""
+    root.reviewTask = null
+    root.copyOnly = false
+    root.originalTask = task || null
     root.editingHref = task ? task.href : ""
     root.formParentUid = !task && parent ? parent.uid : ""
     root.formParentSummary = !task && parent ? parent.summary : ""
@@ -797,6 +861,9 @@ Panel {
   }
 
   function cancelForm() {
+    if (root.busy) return
+    root.reviewTask = null
+    root.copyOnly = false
     root.mode = "list"
     root.formError = ""
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
@@ -804,17 +871,20 @@ Panel {
 
   function saveForm() {
     var c = panel.loadedContent
-    if (!c || root.busy) return
+    if (!c || root.busy || root.reviewTask || root.copyOnly) return
     var summary = String(c.titleField.text).trim()
     if (summary === "") { root.formError = strings.t("form.needTitle"); c.titleField.forceActiveFocus(); return }
     if (!Model.dueInputValid(c.dueField.text)) { root.formError = strings.t("form.badDue"); c.dueField.forceActiveFocus(); return }
+    titleRefocus.stop()
     root.formError = ""
-    run(Model.saveArgs(root.editingHref, {
+    var args = Model.saveArgs(root.editingHref, {
       summary: summary,
       description: c.notesField.text,
       due: c.dueField.text,
       priorityLevel: root.formPriority
-    }, root.formParentUid), "save")
+    }, root.formParentUid, root.originalTask)
+    if (!args.length) { cancelForm(); return }
+    run(args, "save")
     Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
   }
 
@@ -872,10 +942,12 @@ Panel {
       property alias titleField: titleField
       property alias dueField: dueField
       property alias notesField: notesField
+      property alias reviewBox: reviewBox
       property alias settingsView: settingsView
 
       anchors.fill: parent
       implicitHeight: root.mode === "settings" ? settingsView.implicitHeight
+        : root.mode === "form" && root.reviewTask ? reviewColumn.implicitHeight
         : root.mode === "form" ? formColumn.implicitHeight
         : listColumn.implicitHeight
       blocked: root.textMode
@@ -1362,7 +1434,8 @@ Panel {
       // ================= FORM =================
       Column {
         id: formColumn
-        visible: root.mode === "form"
+        visible: root.mode === "form" && !root.reviewTask
+        enabled: !root.busy
         width: parent.width
         spacing: Style.space(6)
 
@@ -1383,9 +1456,10 @@ Panel {
           text: strings.t("form.subtaskOf").arg(root.formParentSummary)
         }
 
-        PlainText { text: strings.t("form.title"); color: root.dim; font.pixelSize: Style.font.caption }
+        PlainText { text: root.originalTask && root.originalTask.summaryClipped ? strings.t("form.clippedTitle") : strings.t("form.title"); color: root.dim; font.pixelSize: Style.font.caption }
         TextField {
           id: titleField
+          readOnly: root.copyOnly || (!!root.originalTask && root.originalTask.summaryClipped)
           width: parent.width
           placeholderText: strings.t("form.titlePlaceholder")
           maximumLength: 500
@@ -1396,6 +1470,7 @@ Panel {
         PlainText { text: strings.t("form.due"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
         TextField {
           id: dueField
+          readOnly: root.copyOnly
           width: parent.width
           placeholderText: strings.t("form.duePlaceholder")
           maximumLength: 40
@@ -1408,6 +1483,7 @@ Panel {
         PlainText { text: strings.t("form.priority"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
         ButtonGroup {
           id: priorityGroup
+          enabled: !root.copyOnly
           value: root.formPriority
           options: [
             { value: "none", label: strings.t("prio.none") },
@@ -1421,13 +1497,14 @@ Panel {
           Keys.onEscapePressed: root.cancelForm()
         }
 
-        PlainText { text: strings.t("form.notes"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
+        PlainText { text: root.originalTask && root.originalTask.descriptionClipped ? strings.t("form.clippedNotes") : strings.t("form.notes"); color: root.dim; font.pixelSize: Style.font.caption; topPadding: Style.space(4) }
         QQC.ScrollView {
           width: parent.width
           height: Style.space(96)
 
           QQC.TextArea {
             id: notesField
+            readOnly: root.copyOnly || (!!root.originalTask && root.originalTask.descriptionClipped)
             wrapMode: TextEdit.Wrap
             textFormat: TextEdit.PlainText
             placeholderText: strings.t("form.notesPlaceholder")
@@ -1481,6 +1558,7 @@ Panel {
             }
             Button {
               id: saveButton
+              enabled: !root.copyOnly
               iconText: root.busy ? "󰝲" : "󰄬"
               iconSpinning: root.busy
               text: strings.t("form.save")
@@ -1510,6 +1588,51 @@ Panel {
             else if ((e.key === Qt.Key_Return || e.key === Qt.Key_Enter)
                      && (singleLine || (e.modifiers & Qt.ControlModifier))) {
               root.saveForm(); e.accepted = true
+            }
+          }
+        }
+      }
+
+      Column {
+        id: reviewColumn
+        visible: root.mode === "form" && !!root.reviewTask
+        width: parent.width
+        spacing: Style.space(6)
+        readonly property var fields: root.reviewTask ? Model.reviewFields(root.originalTask,
+          [titleField.text, dueField.text, root.formPriority, notesField.text], root.reviewTask) : []
+        PlainText {
+          width: parent.width
+          wrapMode: Text.WordWrap
+          elide: Text.ElideNone
+          text: strings.t("form.review")
+        }
+        QQC.ScrollView {
+          width: parent.width
+          height: Style.space(260)
+          QQC.TextArea {
+            id: reviewBox
+            readOnly: true
+            selectByMouse: true
+            textFormat: TextEdit.PlainText
+            color: Commons.Color.foreground
+            wrapMode: TextEdit.Wrap
+            text: reviewColumn.fields.map(function(f, i) {
+              var label = strings.t(["form.title", "form.due", "form.priority", "form.notes"][i])
+              if (f.clipped) label = strings.t(i === 0 ? "form.clippedTitle" : "form.clippedNotes")
+              var mark = f.editable ? (root.keepDraft[i] ? "[x] " : "[ ] ") + (i + 1) + " " : ""
+              return mark + label + "\n" + strings.t("form.server") + " " + f.server
+                + "\n" + strings.t("form.draft") + " " + f.draft
+            }).join("\n\n")
+            Keys.onPressed: function(e) {
+              var i = e.key - Qt.Key_1
+              if (i >= 0 && i < 4 && reviewColumn.fields[i].editable) {
+                var next = root.keepDraft.slice()
+                next[i] = !next[i]
+                root.keepDraft = next
+              } else if (e.key === Qt.Key_Return || e.key === Qt.Key_Enter) root.finishReview(reviewColumn.fields)
+              else if (e.key === Qt.Key_Escape) root.cancelForm()
+              else return
+              e.accepted = true
             }
           }
         }

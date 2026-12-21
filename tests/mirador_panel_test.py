@@ -40,7 +40,7 @@ TODAY = dt.date.today()
 
 
 def task(n, summary, **kw):
-    t = {"href": "/caldav/MzU/t%d.ics" % n, "summary": summary, "description": "",
+    t = {"uid": "t%d" % n, "href": "/caldav/MzU/t%d.ics" % n, "summary": summary, "description": "",
          "done": False, "priority": 0, "dueDate": "", "dueTime": "", "dueEpoch": 0,
          "dueAllDay": True, "hasRecurrence": False}
     t.update(kw)
@@ -261,7 +261,7 @@ class PanelTest(Harness):
         self.assertIn("▸ [ ] ▮▮    Submit", h.text())  # 2-col fold gutter before titles
         h.key("Space", text=" ")
         h.drain(until=lambda f: f["counter"] == "3 open")
-        self.assertIn(["--url", URL, "toggle", "--href", "/caldav/MzU/t2.ics"], self.calls())
+        self.assertIn(["--url", URL, "toggle", "--href", "/caldav/MzU/t2.ics", "--etag", '"fake"'], self.calls())
         h.key("d")
         self.assertIn("Old thing", h.text())
         self.assertIn("[x]", h.text())
@@ -323,6 +323,52 @@ class PanelTest(Harness):
         self.assertTrue(h.frame["input"]["capture"])
         self.assertIn("Due:", h.text())
 
+    def test_repeated_review_requires_explicit_resave(self):
+        h = self.start()
+        self.synced()
+        h.key("e")
+        h.type("!")
+        for version in ("v2", "v3"):
+            rows = self.read()
+            rows[0].update(etag='"%s"' % version, summary="Phone " + version, description=version)
+            self.write(rows)
+            h.key("Enter")
+            h.drain(until=lambda f: "keep draft" in h.text(f))
+            self.assertIn("Phone " + version, h.text())
+            self.assertIn("Grade essays!", h.text())
+            h.key("1")
+            h.key("Enter")
+            self.assertEqual(self.read()[0]["summary"], "Phone " + version)
+        h.key("Enter")
+        h.drain(until=lambda f: not f["input"].get("capture"))
+        self.assertEqual(self.read()[0]["summary"], "Grade essays!")
+        self.assertEqual(self.read()[0]["description"], "v3")
+
+    def test_timeout_blocks_writes_until_refresh(self):
+        h = self.start()
+        self.synced()
+        pathlib.Path(self.state + ".timeout").touch()
+        h.key("Space", text=" ")
+        h.drain(until=lambda f: "Outcome unknown: 1 confirmed" in h.text(f))
+        h.key("Space", text=" ")
+        h.drain(until=lambda f: "Refresh first" in h.text(f))
+        self.assertEqual(len([c for c in self.calls() if "toggle" in c]), 1)
+        h.key("r")
+        self.synced()
+
+    def test_remote_delete_keeps_copyable_draft(self):
+        h = self.start()
+        self.synced()
+        h.key("e")
+        h.type("!")
+        self.write(self.read()[1:])
+        h.key("Enter")
+        h.drain(until=lambda f: "Copy draft" in h.text(f))
+        self.assertIn("Grade essays!", h.text())
+        h.key("Enter")
+        h.key("Esc")
+        self.assertEqual(len([c for c in self.calls() if "update" in c]), 1)
+
     def test_edit_keeps_untouched_fields(self):
         h = self.start()
         self.synced()
@@ -333,8 +379,8 @@ class PanelTest(Harness):
         h.drain(until=lambda f: "Grade essays!" in h.text(f) and not f["input"].get("capture"))
         upd = [c for c in self.calls() if "update" in c][0]
         self.assertEqual(upd[upd.index("--href") + 1], "/caldav/MzU/t1.ics")
-        self.assertEqual(upd[upd.index("--description") + 1], "Section 3 first\nthen the rest")
-        self.assertEqual(upd[upd.index("--priority") + 1], "1")
+        for key in ("--description", "--priority", "--due"):
+            self.assertNotIn(key, upd)
 
     def test_delete_confirm(self):
         h = self.start()
@@ -534,7 +580,7 @@ class SubtaskTest(Harness):
         self.assertIn("Delete “Unrelated”?", h.text())
         h.key("y")
         h.drain(until=lambda f: f["counter"] == "3 open")
-        self.assertNotIn("--cascade", [c for c in self.calls() if "delete" in c][-1])
+        self.assertIn("--cascade", [c for c in self.calls() if "delete" in c][-1])
 
     def test_click_fold_marker(self):
         h = self.start()

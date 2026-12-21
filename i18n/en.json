@@ -1,4 +1,10 @@
 {
+  "form.review": "Task changed. Press 1–4 to keep selected draft fields, Enter to review before saving, Esc to discard.",
+  "form.server": "Server:",
+  "form.draft": "Draft:",
+  "form.copyOnly": "Cannot verify the task. Copy your draft before pressing Esc to discard.",
+  "form.clippedTitle": "Title (truncated, read-only)",
+  "form.clippedNotes": "Notes (truncated, read-only)",
   "bar.tooltipOpen": {
     "one": "%1 open task",
     "other": "%1 open tasks"
@@ -61,6 +67,9 @@
   "prio.high": "High",
   "prio.medium": "Medium",
   "prio.low": "Low",
+  "error.stale": "Refresh (r) before making changes.",
+  "error.progress": "%1 writes confirmed. Review the list. %2",
+  "error.unknown": "Outcome unknown; %1 writes confirmed. Check before retrying. %2",
   "error.generic": "Something went wrong talking to the task server.",
   "error.timeout": "The task server took too long to answer.",
   "setup.title": "Setup needed",

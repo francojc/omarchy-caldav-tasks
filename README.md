@@ -134,7 +134,7 @@ While the form is open the tile captures input, so typing `q` or `t` goes into t
 2. Add the folder once: the command is on screen (`calinator accounts add vdir ~/.local/share/omarchy/caldav-tasks/calinator`), or press **Write the calendar now** and add it from the app (`@` → `a` → **Local folder**).
 3. calinator re-reads the folder at start and on `s`.
 
-It is read-only by contract: the panel stays the editor, and an edit made to a mirrored event in calinator is overwritten by the next run. Tasks without a due date are skipped (a calendar has nowhere to put them); completed ones are left out unless you run the script with `--include-completed`. It runs after each panel sync while the setting is on. To refresh it without opening the panel, point a timer at it (optional):
+It is read-only by contract: the panel stays the editor, and an edit made to a mirrored event in calinator is overwritten by the next run. Tasks without a due date are skipped (a calendar has nowhere to put them); completed ones are left out unless you run the script with `--include-completed`. It runs after panel refreshes and confirmed changes (including partial cascades) while enabled. Rapid changes share one pending export. Mirror errors appear separately under Terminal. To refresh it without opening the panel, point a timer at it (optional):
 
 ```ini
 # ~/.config/systemd/user/caldav-tasks-mirror.service
@@ -188,8 +188,16 @@ Network: HTTPS to the configured collection only, 20 s timeout, 8 MiB response c
 | "Task list not found" | The address is not a task list. `Find my task lists` on the same server shows what is there. |
 | The count is right, the list is empty | Only completed tasks are left; press `d`. |
 | Two-factor login | Most servers want an app password for CalDAV (iCloud: account.apple.com → App-Specific Passwords). |
-| A task changed meanwhile | Writes use `If-Match` ETags, so nothing is clobbered: the list refreshes and you retry. |
+| A task changed meanwhile | Review the draft against the server. Press 1–4 to keep individual edits (title, due, priority, notes), Enter to return to the form, then save. Esc discards. |
 | The panel does nothing after an update | `omarchy restart shell`. |
+
+### Safe editing
+
+Both editors require strong ETags for changes to existing tasks. Only edited fields are submitted. Clipped text cannot be replaced. If the task disappears or cannot be verified, keep a copy of your draft before leaving the form.
+
+Cascade operations check the confirmed task tree first and process children before parents. CalDAV cannot make these writes atomic. On failure, check the confirmed count and refreshed list; press `r` if stale. After a timeout the last write may have succeeded. Check before creating again or confirming remaining work. Lists over 1,000 tasks are rejected rather than silently truncated.
+
+Direct helper callers: pass the list result’s quoted `--etag` with update, toggle and delete. For `--children` and `--cascade`, send a JSON object mapping all descendant hrefs to their quoted ETags on stdin (including completed descendants, excluding the parent). Use `{}` for a leaf.
 
 ## Upgrading from 2.x
 

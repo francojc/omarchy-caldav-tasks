@@ -38,6 +38,9 @@ function sanitizeTasks(raw) {
     if (!/^\/[A-Za-z0-9._@%+\/-]+\.ics$/.test(href)) continue
     out.push({
       href: href,
+      etag: typeof t.etag === "string" && /^"[!#-~]{0,510}"$/.test(t.etag) ? t.etag : "",
+      summaryClipped: !!t.summaryClipped || String(t.summary || "").length > 500,
+      descriptionClipped: !!t.descriptionClipped || String(t.description || "").length > 8000,
       summary: str(t.summary, 500),
       description: str(t.description, 8000),
       done: t.done === true,
@@ -215,14 +218,20 @@ function parentRowIndex(rows, i) {
   return -1
 }
 
+function cascadeScope(tasks, task) {
+  var scope = {}
+  descendants(tasks, task.uid).forEach(function(t) { scope[t.href] = t.etag })
+  return JSON.stringify(scope)
+}
+
 function toggleArgs(task, withChildren) {
-  var a = ["toggle", "--href", task.href]
+  var a = ["toggle", "--href", task.href, "--etag", task.etag]
   if (withChildren) a.push("--children")
   return a
 }
 
-function deleteArgs(href, cascade) {
-  var a = ["delete", "--href", href]
+function deleteArgs(task, cascade) {
+  var a = ["delete", "--href", task.href, "--etag", task.etag]
   if (cascade) a.push("--cascade")
   return a
 }
@@ -267,14 +276,33 @@ function dueInputValid(text) {
 
 // Arguments after the global flags for a save from the form. Every value is
 // its own argv entry: nothing here goes through a shell.
-function saveArgs(href, form, parentUid) {
-  var args = href ? ["update", "--href", href] : ["create"]
-  args.push("--summary", String(form.summary || "").trim())
-  args.push("--description", String(form.description || ""))
-  args.push("--due", String(form.due || "").trim())
-  args.push("--priority", String(priorityValue(form.priorityLevel)))
+function saveArgs(href, form, parentUid, original) {
+  var args = href ? ["update", "--href", href, "--etag", original ? original.etag : ""] : ["create"]
+  var old = href && original
+  var title = String(form.summary || "").trim()
+  var notes = String(form.description || "")
+  var due = String(form.due || "").trim()
+  if (!old || (!old.summaryClipped && title !== old.summary.trim())) args.push("--summary", title)
+  if (!old || (!old.descriptionClipped && notes !== old.description)) args.push("--description", notes)
+  if (!old || due !== dueInput(old)) args.push("--due", due)
+  if (!old || form.priorityLevel !== priorityLevel(old.priority)) args.push("--priority", String(priorityValue(form.priorityLevel)))
+  if (old && args.length === 5) return []
   if (!href && parentUid) args.push("--parent", String(parentUid))
   return args
+}
+
+function formValues(task) {
+  return [task.summary, dueInput(task), priorityLevel(task.priority), task.description]
+}
+
+function reviewFields(old, draft, fresh) {
+  var before = formValues(old)
+  var server = formValues(fresh)
+  return draft.map(function(value, i) {
+    var clipped = i === 0 ? fresh.summaryClipped : i === 3 && fresh.descriptionClipped
+    return { draft: value, server: server[i], clipped: !!clipped,
+             editable: !clipped && value !== before[i] && value !== server[i] }
+  })
 }
 
 function parseResult(text) {
@@ -289,6 +317,8 @@ function parseResult(text) {
   out.ok = data.ok === true
   out.error = str(data.error, 300)
   out.kind = str(data.kind, 20)
+  out.confirmed = Math.max(0, Math.min(MAX_TASKS, Number(data.confirmed) || 0))
+  out.unknown = data.unknown === true
   if (Array.isArray(data.tasks)) out.tasks = sanitizeTasks(data.tasks)
   return out
 }

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 
 const src = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
 const M = {}
-vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, parseResult, clampIndex, treeRows, descendants, openDescendantCount, descendantCount, parentRowIndex, toggleArgs, deleteArgs, normalizeUrl, connectionProblem, configSetArgs, configTestArgs, listsArgs, parseConfig, parseLists, parseTest, passwordSource, miradorCommand, AUTH_MODES, doctorCommandPlain, scriptPath, parseMirror})", { M })
+vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, reviewFields, cascadeScope, parseResult, clampIndex, treeRows, descendants, openDescendantCount, descendantCount, parentRowIndex, toggleArgs, deleteArgs, normalizeUrl, connectionProblem, configSetArgs, configTestArgs, listsArgs, parseConfig, parseLists, parseTest, passwordSource, miradorCommand, AUTH_MODES, doctorCommandPlain, scriptPath, parseMirror})", { M })
 
 const now = new Date(2026, 11, 6, 12, 0)
 const t = (o) => M.sanitizeTasks([{ href: "/caldav/MzU/a.ics", summary: "x", ...o }])[0]
@@ -205,9 +205,9 @@ assert.equal(M.parentRowIndex(rows, open.indexOf("o")), -1, "orphan: parent not 
 assert.deepEqual([...M.saveArgs("", { summary: "s" }, "p1")].slice(-2), ["--parent", "p1"])
 assert.ok(!M.saveArgs("/l/a.ics", { summary: "s" }, "p1").includes("--parent"), "edit never re-parents")
 assert.ok(!M.saveArgs("", { summary: "s" }).includes("--parent"))
-assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics" }, true)], ["toggle", "--href", "/l/a.ics", "--children"])
-assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics" }, false)], ["toggle", "--href", "/l/a.ics"])
-assert.deepEqual([...M.deleteArgs("/l/a.ics", true)], ["delete", "--href", "/l/a.ics", "--cascade"])
+assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics", etag: '"e"' }, true)], ["toggle", "--href", "/l/a.ics", "--etag", '"e"', "--children"])
+assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics", etag: '"e"' }, false)], ["toggle", "--href", "/l/a.ics", "--etag", '"e"'])
+assert.deepEqual([...M.deleteArgs({ href: "/l/a.ics", etag: '"e"' }, true)], ["delete", "--href", "/l/a.ics", "--etag", '"e"', "--cascade"])
 
 // ---- settings -----------------------------------------------------------
 // https only, normalized to a trailing slash, nothing else gets through
@@ -329,4 +329,92 @@ assert.equal(M.parseMirror(JSON.stringify({ ok: true, written: 99999 })).written
 assert.equal(M.parseConfig(JSON.stringify({ ok: true, exists: true, url: "https://s.test/x/" })).exists, true)
 assert.equal(M.parseConfig(JSON.stringify({ ok: true, url: "https://s.test/x/" })).exists, false)
 
+{
+  const [old] = M.sanitizeTasks([{ href: "/l/t.ics", etag: '"v1"', summary: "work",
+    priority: 3, description: "abc", dueDate: "2026-12-01" }])
+  const form = { summary: "work", priorityLevel: "high", description: "abc", due: "2026-12-01" }
+  const base = ["update", "--href", old.href, "--etag", '"v1"']
+  assert.deepEqual([...M.saveArgs(old.href, form, "", old)], [])
+  assert.deepEqual([...M.saveArgs(old.href, { ...form, due: "", description: "" }, "", old)],
+    [...base, "--description", "", "--due", ""])
+  assert.deepEqual([...M.saveArgs(old.href, { ...form, summary: "new" }, "", old)], [...base, "--summary", "new"])
+  const review = M.reviewFields(old, ["mine", form.due, "high", "abc"],
+    { ...old, summary: "phone", description: "new notes" })
+  assert.equal(review[0].editable, true)
+  assert.equal(review[3].editable, false)
+  for (const tag of ["", 'W/"v1"', "*"]) {
+    assert.equal(M.sanitizeTasks([{ ...old, etag: tag }])[0].etag, "")
+  }
+}
+// Run the panel's JS handlers with isolated process/timer doubles, never the desktop.
+const panelSource = readFileSync(new URL("../Panel.qml", import.meta.url), "utf8")
+function panelHandlers(names, env) {
+  const functions = names.map(name => {
+    const start = panelSource.indexOf("  function " + name + "(")
+    assert.ok(start >= 0, name)
+    return panelSource.slice(start, panelSource.indexOf("\n  }", start) + 4)
+  })
+  return vm.runInNewContext(functions.join("\n") + "\n({" + names.join(",") + "})", env)
+}
+{
+  const root = {pendingKind: "toggle", busy: true}
+  const panel = panelHandlers(["finish", "run"], {root, Model: M, helper: {running: false},
+    watchdog: {stop() {}}, runDoctor() {}, strings: {t() { return {arg() { return this }} }}})
+  panel.finish(JSON.stringify({ok: false, unknown: true, kind: "network", confirmed: 1}))
+  assert.equal(root.stale, true)
+  assert.equal(panel.run([], "toggle"), false)
+  root.pendingKind = "list"
+  panel.finish(JSON.stringify({ok: true, tasks: []}))
+  assert.equal(root.stale, false)
+  root.pendingKind = "delete"
+  panel.finish(JSON.stringify({ok: false, kind: "conflict", confirmed: 1, tasks: [{href: "/p.ics"}]}))
+  assert.equal(root.tasks[0].href, "/p.ics")
+  assert.equal(root.stale, false)
+}
+{
+  let starts = 0, scheduled = false
+  const root = {mirrorTasks: true, mirrorScript: "/stub", errorText: ""}
+  const mirrorProc = {running: false}
+  const mirrorDelay = {restart() { scheduled = true }, stop() { scheduled = false }}
+  const env = {root, Model: M, mirrorProc, mirrorDelay, watchdog: {stop() {}}, runDoctor() {},
+    strings: {t() { return {arg() { return this }} }}}
+  const panel = panelHandlers(["finish", "queueMirror", "runMirror", "finishMirror"], env)
+  Object.assign(env, panel)
+  function tick() {
+    if (!scheduled) return
+    panel.runMirror()
+    if (mirrorProc.running) starts++
+  }
+  function exit() {
+    mirrorProc.running = false
+    vm.runInNewContext(panelSource.match(/onExited: (if \(root\.mirrorQueued[^\n]+)/)[1], env)
+  }
+  for (const kind of ["save", "save", "toggle", "delete"]) {
+    root.pendingKind = kind
+    panel.finish(JSON.stringify({ok: true, tasks: []}))
+    assert.equal(scheduled, true)
+  }
+  tick()
+  assert.equal(starts, 1)
+  for (const kind of ["delete", "toggle"]) {
+    root.pendingKind = kind
+    panel.finish(JSON.stringify({ok: false, kind: "conflict", confirmed: 1, tasks: []}))
+  }
+  assert.equal(root.mirrorQueued, true)
+  assert.equal(scheduled, false)
+  root.errorText = "task error"
+  panel.finishMirror('{"ok":false,"error":"mirror error"}')
+  assert.equal(root.mirrorError, "mirror error")
+  assert.equal(root.errorText, "task error")
+  exit()
+  tick()
+  assert.equal(starts, 2)
+  panel.queueMirror()
+  root.mirrorTasks = false
+  exit()
+  tick()
+  panel.runMirror()
+  assert.equal(mirrorProc.running, false)
+  assert.equal(starts, 2)
+}
 console.log("model tests: ok")

@@ -32,6 +32,7 @@ sub.add_parser("list")
 for name in ("create", "update"):
     p = sub.add_parser(name)
     p.add_argument("--href")
+    p.add_argument("--etag")
     p.add_argument("--summary")
     p.add_argument("--description")
     p.add_argument("--due")
@@ -41,6 +42,7 @@ for name in ("create", "update"):
 for name in ("toggle", "delete"):
     p = sub.add_parser(name)
     p.add_argument("--href")
+    p.add_argument("--etag")
     p.add_argument("--children" if name == "toggle" else "--cascade", action="store_true")
 export = sub.add_parser("export")
 export.add_argument("--to")
@@ -93,19 +95,41 @@ def find(href):
     sys.exit(1)
 
 
+for task in tasks:
+    task.setdefault("etag", '"fake"')
+
+if a.cmd in ("update", "toggle", "delete"):
+    if os.path.exists(state + ".timeout"):
+        print(json.dumps({"ok": False, "kind": "network", "unknown": True,
+                          "error": "timeout", "confirmed": 1}))
+        sys.exit(1)
+    original = find(a.href)
+    mismatch = a.etag != original["etag"]
+    if getattr(a, "children", False) or getattr(a, "cascade", False):
+        mismatch |= json.load(sys.stdin) != {c["href"]: c["etag"] for c in below(original["uid"])}
+    if mismatch:
+        print(json.dumps({"ok": False, "kind": "conflict", "error": "Task changed", "tasks": tasks}))
+        sys.exit(1)
+    original["etag"] = '"%s"' % uuid.uuid4()
+
 if a.cmd == "create":
     u = str(uuid.uuid4())
     if a.parent and not any(t.get("uid") == a.parent for t in tasks):
         print(json.dumps({"ok": False, "kind": "input", "error": "The parent task is not in this list any more"}))
         sys.exit(1)
-    tasks.append({"href": "/caldav/MzU/%s.ics" % u, "uid": u, "parentUid": a.parent or "", "summary": a.summary,
+    tasks.append({"etag": '"fake"', "href": "/caldav/MzU/%s.ics" % u, "uid": u, "parentUid": a.parent or "", "summary": a.summary,
                   "description": a.description or "", "done": False,
                   "priority": int(a.priority or 0), "dueDate": due(a.due), "dueTime": "",
                   "dueEpoch": 0, "dueAllDay": True, "hasRecurrence": False})
 elif a.cmd == "update":
     t = find(a.href)
-    t.update(summary=a.summary, description=a.description or "",
-             priority=int(a.priority or 0), dueDate=due(a.due))
+    for key in ("summary", "description"):
+        if getattr(a, key) is not None:
+            t[key] = getattr(a, key)
+    if a.priority is not None:
+        t["priority"] = int(a.priority or 0)
+    if a.due is not None:
+        t["dueDate"] = due(a.due)
 elif a.cmd == "toggle":
     t = find(a.href)
     t["done"] = not t["done"]

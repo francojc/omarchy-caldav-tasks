@@ -150,6 +150,9 @@ def sanitize(raw):
             epoch = 0
         out.append({
             "href": href,
+            "etag": str(t.get("etag", "")) if len(str(t.get("etag", ""))) <= 512 else "",
+            "summaryClipped": bool(t.get("summaryClipped")),
+            "descriptionClipped": bool(t.get("descriptionClipped")),
             "summary": clean(t.get("summary"), 500).strip() or "(untitled)",
             "description": clean(t.get("description"), 8000, keep_newlines=True),
             "done": t.get("done") is True,
@@ -433,6 +436,7 @@ class Panel:
         self.collapsed = set()  # folded parents, by UID (in memory only)
         self.form = None
         self.pending_toggle = set()
+        self.stale = False
         self.jobs = queue.Queue()
         self.proc = None
         self.last_minute = ""
@@ -514,19 +518,20 @@ class Panel:
             argv += ["--pass-entry", c["pass_entry"]]
         return argv + args
 
-    def run_helper(self, args):
+    def run_helper(self, args, scope=None):
         env = dict(os.environ)
         env.pop("GPG_TTY", None)
         # Never let a pinentry prompt draw over the dashboard: fail instead.
         env["PASSWORD_STORE_GPG_OPTS"] = (env.get("PASSWORD_STORE_GPG_OPTS", "") + " --pinentry-mode=error").strip()
         try:
             self.proc = subprocess.Popen(
-                self.helper_argv(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                self.helper_argv(args), stdin=subprocess.PIPE if scope else subprocess.DEVNULL, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, env=env, start_new_session=True)
-            out, _ = self.proc.communicate(timeout=HELPER_TIMEOUT)
+            out, _ = self.proc.communicate(input=scope, timeout=HELPER_TIMEOUT)
         except subprocess.TimeoutExpired:
             self.proc.kill()
-            return {"ok": False, "kind": "network", "error": "Timed out"}
+            self.proc.communicate()
+            return {"ok": False, "kind": "network", "error": "Timed out", "unknown": True}
         except OSError as e:
             return {"ok": False, "kind": "server", "error": "Can't run helper: %s" % e.strerror}
         finally:
@@ -536,7 +541,7 @@ class Panel:
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            return {"ok": False, "kind": "server", "error": "The task helper returned nothing readable"}
+            return {"ok": False, "kind": "server", "error": "The task helper returned nothing readable", "unknown": True}
         return data
 
     def worker(self):
@@ -546,23 +551,26 @@ class Panel:
             try:
                 job = self.jobs.get(timeout=timeout)
             except queue.Empty:
-                job = ("list", [], None)
+                job = ("list", [], None, None)
             if job is None:
                 return
-            kind, args, ctx = job
+            kind, args, ctx, scope = job
             with self.lock:
                 self.busy += 1
             self.emit()
-            data = self.run_helper([kind] + args)
+            if kind != "list" and self.stale:
+                data = {"ok": False, "kind": "stale", "error": "Refresh first (r)"}
+            else:
+                data = self.run_helper([kind] + args, scope)
             self.finish(kind, ctx, data)
             mins = self.config.get("refresh_minutes", 15)
             next_sync = time.monotonic() + mins * 60 if mins else None
 
-    def submit(self, kind, args=(), ctx=None):
+    def submit(self, kind, args=(), ctx=None, scope=None):
         # A refresh already waiting covers another refresh.
         if kind == "list" and any(j and j[0] == "list" for j in list(self.jobs.queue)):
             return
-        self.jobs.put((kind, list(args), ctx))
+        self.jobs.put((kind, list(args), ctx, scope))
 
     def finish(self, kind, ctx, data):
         with self.lock:
@@ -571,7 +579,10 @@ class Panel:
             err_kind = str(data.get("kind", ""))[:20]
             err = clean(data.get("error", ""), 300).strip()
             if isinstance(data.get("tasks"), list):
+                self.stale = False
                 self.absorb(sanitize(data["tasks"]), own=(kind == "create" and ok))
+            elif not ok and err_kind != "input":
+                self.stale = True
             if kind == "toggle" and ctx:
                 self.pending_toggle.discard(ctx)
             if ok:
@@ -586,15 +597,29 @@ class Panel:
                 self.form["error"] = err or "Check the fields"
                 self.form["saving"] = False
             elif err_kind == "conflict":
-                self.notice = err or "Changed elsewhere; refreshed. Try again."
-                if self.mode == "form":
-                    self.form["saving"] = False
+                self.notice = err or "Changed elsewhere; refresh required."
+                if self.mode == "form" and kind in ("create", "update"):
+                    f = self.form
+                    f["saving"] = False
+                    fresh = next((t for t in self.tasks if t["href"] == f["href"]), None)
+                    if (not isinstance(data.get("tasks"), list) or not fresh or not fresh["etag"]
+                            or fresh["uid"] != f["original"]["uid"]):
+                        f["blocked"] = True
+                        f["error"] = "Cannot verify task. Copy draft; Esc discards."
+                    else:
+                        f.update(review=fresh, keep=set(), offset=0, page=0, error="")
             else:
                 self.error_kind = err_kind or "server"
                 self.error = ERROR_TEXT.get(self.error_kind, err or "Something went wrong")
                 if self.mode == "form":
                     self.form["saving"] = False
                     self.form["error"] = self.error
+            if kind != "list" and not ok and (self.stale or data.get("confirmed") or data.get("unknown")):
+                status = "Outcome unknown" if data.get("unknown") else "Stopped"
+                retry = "r refresh" if self.stale else "review list"
+                self.error = "%s: %s confirmed; %s. %s" % (status, data.get("confirmed", 0), retry, err)
+                if kind in ("update", "create") and self.mode == "form":
+                    self.form.update(blocked=True, saving=False, error=self.error)
         self.emit()
 
     def absorb(self, tasks, own=False):
@@ -651,6 +676,7 @@ class Panel:
     def open_form(self, task, parent=None):
         self.form = {
             "href": task["href"] if task else "",
+            "original": dict(task) if task else None,
             "parent_uid": parent["uid"] if parent and not task else "",
             "parent_summary": parent["summary"] if parent and not task else "",
             "fields": [Field(task["summary"] if task else ""),
@@ -664,6 +690,8 @@ class Panel:
 
     def save_form(self):
         f = self.form
+        if f.get("blocked") or f.get("review"):
+            return
         title = f["fields"][0].text.strip()
         due = f["fields"][1].text.strip()
         if not title:
@@ -673,11 +701,25 @@ class Panel:
             f["error"] = "Due: 2026-12-31, 2026-12-31 14:00, today, tomorrow, +3"
             f["focus"] = 1
             return
-        args = ["--summary", title, "--description", f["fields"][3].text,
-                "--due", due, "--priority", str(PRIORITY_VALUE[f["priority"]])]
+        old = f["original"]
+        args = []
+        for key, value, previous in (
+                ("summary", title, old["summary"].strip() if old else None),
+                ("description", f["fields"][3].text, old["description"] if old else None),
+                ("due", due, due_input(old) if old else None),
+                ("priority", str(PRIORITY_VALUE[f["priority"]]),
+                 str(PRIORITY_VALUE[priority_level(old["priority"])]) if old else None)):
+            if value != previous:
+                if old and old.get(key + "Clipped"):
+                    f["error"] = "Cannot replace clipped " + key
+                    return
+                args.extend(["--" + key, value])
+        if not args:
+            self.mode, self.form = "list", None
+            return
         f["error"], f["saving"] = "", True
         if f["href"]:
-            self.submit("update", ["--href", f["href"]] + args)
+            self.submit("update", ["--href", f["href"], "--etag", f["original"].get("etag", "")] + args)
         else:
             self.submit("create", args + (["--parent", f["parent_uid"]] if f["parent_uid"] else []))
 
@@ -755,7 +797,7 @@ class Panel:
                 self.collapsed.discard(r["task"]["uid"])
         elif k in ("x", "Delete") and self.current():
             t = self.current()
-            self.confirm = {"kind": "delete", "href": t["href"], "summary": t["summary"],
+            self.confirm = {"kind": "delete", **self.snapshot(t),
                             "count": len(descendants(self.tasks, t["uid"]))}
             self.mode = "confirm"
         elif k == "d":
@@ -789,30 +831,70 @@ class Panel:
         if not t["done"]:
             open_below = sum(1 for d in descendants(self.tasks, t["uid"]) if not d["done"])
             if open_below:
-                self.confirm = {"kind": "complete", "href": t["href"], "summary": t["summary"],
+                self.confirm = {"kind": "complete", **self.snapshot(t),
                                 "count": open_below}
                 self.mode = "confirm"
                 return
-        self.send_toggle(t["href"], False)
+        self.send_toggle(t, False)
 
-    def send_toggle(self, href, children):
-        self.pending_toggle.add(href)
-        self.submit("toggle", ["--href", href] + (["--children"] if children else []), ctx=href)
+    def snapshot(self, t):
+        scope = {d["href"]: d["etag"] for d in descendants(self.tasks, t["uid"])}
+        return {**t, "scope": json.dumps(scope)}
+
+    def send_toggle(self, t, children):
+        self.pending_toggle.add(t["href"])
+        args = ["--href", t["href"], "--etag", t["etag"]]
+        self.submit("toggle", args + (["--children"] if children else []),
+                    ctx=t["href"], scope=t["scope"] if children else None)
 
     def confirm_key(self, k):
         c = self.confirm or {}
         if k in ("y", "Enter"):
             if c.get("kind") == "complete":
-                self.send_toggle(c["href"], True)
+                self.send_toggle(c, True)
             elif c.get("href"):
-                self.submit("delete", ["--href", c["href"]] + (["--cascade"] if c["count"] else []))
+                self.submit("delete", ["--href", c["href"], "--etag", c["etag"], "--cascade"], scope=c["scope"])
             self.mode, self.confirm = "list", None
         elif k == "n":
             if c.get("kind") == "complete":
-                self.send_toggle(c["href"], False)
+                self.send_toggle(c, False)
             self.mode, self.confirm = "list", None
         elif k == "Esc":
             self.mode, self.confirm = "list", None
+
+    def review_fields(self):
+        f = self.form
+        old, new = f["original"], f["review"]
+
+        def values(t):
+            return [t["summary"], due_input(t), priority_level(t["priority"]), t["description"]]
+
+        before, server = values(old), values(new)
+        for i, field in enumerate(f["fields"]):
+            draft = field.text if field else f["priority"]
+            clipped = (i == 0 and new["summaryClipped"]) or (i == 3 and new["descriptionClipped"])
+            yield draft, server[i], not clipped and draft not in (before[i], server[i])
+
+    def review_key(self, k):
+        f = self.form
+        fields = list(self.review_fields())
+        if k in ("1", "2", "3", "4") and fields[int(k) - 1][2]:
+            f["keep"].symmetric_difference_update({int(k) - 1})
+        elif k in ("Up", "Down"):
+            f["page"] = (f["page"] + (1 if k == "Down" else -1)) % 4
+            f["offset"] = 0
+        elif k in ("Left", "Right"):
+            limit = max(len(s) for pair in fields for s in pair[:2])
+            f["offset"] = max(0, min(limit, f["offset"] + (8 if k == "Right" else -8)))
+        elif k == "Enter":
+            for i, (_, server, _) in enumerate(fields):
+                if i not in f["keep"]:
+                    if i == 2:
+                        f["priority"] = server
+                    else:
+                        f["fields"][i] = Field(server, multiline=i == 3)
+            f["original"] = f.pop("review")
+            self.notice = ""
 
     def form_key(self, k, code, text, mods):
         f = self.form
@@ -820,6 +902,9 @@ class Panel:
             return
         if k == "Esc":
             self.mode, self.form = "list", None
+            return
+        if f.get("review"):
+            self.review_key(k)
             return
         if k in ("Tab", "Down"):
             f["focus"] = (f["focus"] + 1) % 4
@@ -829,6 +914,10 @@ class Panel:
             return
         if k in ("Enter", "Ctrl+s"):
             self.save_form()
+            return
+        if self.read_only():
+            if f["focus"] != 2 and k in ("Left", "Right", "Home", "End"):
+                f["fields"][f["focus"]].key(k, code, text, mods)
             return
         if f["focus"] == 2:
             i = PRIORITIES.index(f["priority"])
@@ -848,9 +937,15 @@ class Panel:
         if f["fields"][f["focus"]].key(k, code, text, mods):
             f["error"] = ""
 
+    def read_only(self):
+        f = self.form
+        key = {0: "summaryClipped", 3: "descriptionClipped"}.get(f["focus"])
+        return f.get("blocked") or (f["original"] and f["original"].get(key))
+
     def on_paste(self, text):
         with self.lock:
-            if self.mode == "form" and not self.form["saving"] and self.form["focus"] != 2:
+            if self.mode == "form" and not self.form["saving"] and self.form["focus"] != 2 \
+                    and not self.form.get("review") and not self.read_only():
                 self.form["fields"][self.form["focus"]].insert(str(text)[:8000])
         self.emit()
 
@@ -932,7 +1027,10 @@ class Panel:
                         {"key": "Esc", "action": "cancel", "primary": True},
                         {"key": "Tab", "action": "next field", "primary": True},
                         {"key": "Alt+Enter", "action": "new line in notes"}]
-            policy = {"capture": True, "keys": [], "paste": True, "mouse": False}
+            if self.form.get("review"):
+                bindings = [{"key": "Enter", "action": "review"}, {"key": "Esc", "action": "discard"},
+                            {"key": "Up/Down", "action": "field"}, {"key": "Left/Right", "action": "scroll"}]
+            policy = {"capture": True, "keys": [], "paste": not self.form.get("review"), "mouse": False}
         else:
             # summary line
             od, td = states.count("overdue"), states.count("today")
@@ -1061,6 +1159,16 @@ class Panel:
 
     def render_form(self, w):
         f = self.form
+        if f.get("review"):
+            lines = [{"spans": [span("1–4 keep draft · Enter review · Esc discard", "theme:warning")]}]
+            fields = list(enumerate(self.review_fields()))
+            for i, (draft, server, editable) in fields[f["page"]:] + fields[:f["page"]]:
+                mark = ("[x]" if i in f["keep"] else "[ ]") if editable else "   "
+                label = ("Title", "Due", "Priority", "Notes")[i]
+                lines.append({"spans": [span("%s%d %s" % (mark, i + 1, label), "theme:accent")]})
+                for prefix, s in (("Server ", server), ("Draft  ", draft)):
+                    lines.append({"spans": [span(fit(prefix + s.replace("\n", "↵")[f["offset"]:], w))]})
+            return lines, None
         lw = 10
         fw = max(4, w - lw)
         head = "Edit task" if f["href"] else ("New subtask" if f["parent_uid"] else "New task")
@@ -1070,6 +1178,11 @@ class Panel:
                             span("   saving…" if f["saving"] else "", "theme:muted")]}]
         cursor = None
         labels = ["Title", "Due", "Priority", "Notes"]
+        if f["original"]:
+            if f["original"].get("summaryClipped"):
+                labels[0] = "Clipped!"
+            if f["original"].get("descriptionClipped"):
+                labels[3] = "Clipped!"
         for i, label in enumerate(labels):
             focused = f["focus"] == i
             lab = span(pad(label, lw), "theme:accent" if focused else "theme:label", bold=focused)

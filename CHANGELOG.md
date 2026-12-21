@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Check the displayed task version in Omarchy and Mirador. Keep conflicting drafts for field-by-field review, omit unchanged fields and protect clipped text.
+- Preflight cascade membership, write children first, report partial progress and require a refresh after uncertain failures without fresh data. Reject oversized collections.
+- Coalesce Calinator exports after panel changes, including partial writes.
+
+### Compatibility
+
+- Helper updates, toggles and deletes require a strong `--etag`. Cascades also require a descendant version map on stdin.
+
 ## 3.0.1 – 2026-12-21
 
 ### Fixed

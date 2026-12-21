@@ -329,7 +329,7 @@ class FakeServer:
 
 
 def args(**kw):
-    base = dict(href=HREF, summary=None, description=None, due=None, priority=None)
+    base = dict(href=HREF, etag='"e1"', summary=None, description=None, due=None, priority=None)
     base.update(kw)
     return types.SimpleNamespace(**base)
 
@@ -347,15 +347,18 @@ class ConditionalWrites(unittest.TestCase):
         def request(self, method, url, body=None, headers=None):
             self.calls.append((method, url, headers or {}))
 
-    def test_quoted(self):
-        self.assertEqual(m.quoted("abc"), '"abc"')
-        self.assertEqual(m.quoted('"abc"'), '"abc"')
-        self.assertEqual(m.quoted('W/"abc"'), 'W/"abc"')
-        self.assertEqual(m.quoted("  "), "")
+    def test_no_unconditional_write(self):
+        dav = self.Dav()
+        for tag in (None, "", "*", 'W/"abc"', '"abc", "def"', "abc"):
+            with self.assertRaises(m.Fail):
+                m.put(dav, HREF, "X", etag=tag)
+            with self.assertRaises(m.Fail):
+                m.delete_one(dav, HREF, tag)
+        self.assertFalse(dav.calls)
 
     def test_put_update_uses_if_match(self):
         dav = self.Dav()
-        m.put(dav, HREF, "X", etag="e1")
+        m.put(dav, HREF, "X", etag='"e1"')
         h = dav.calls[0][2]
         self.assertEqual(h.get("If-Match"), '"e1"')
         self.assertNotIn("If-None-Match", h)
@@ -377,6 +380,60 @@ class ConditionalWrites(unittest.TestCase):
     def test_non_https_rejected(self):
         with self.assertRaises(m.Fail):
             m.Dav("http://dav.example/caldav/MzU/", "u", "p")
+
+
+class GuardedEdits(unittest.TestCase):
+    def test_stale_missing_weak_and_noop(self):
+        with FakeServer(SAMPLE) as s:
+            for tag in (None, "", "*", 'W/"e1"', '"past"'):
+                with self.assertRaises(m.Fail):
+                    m.update_task(None, args(etag=tag, summary="mine"))
+            m.update_task(None, args())
+            self.assertEqual(s.puts, [])
+
+    def test_overflow_not_silently_truncated(self):
+        class Report:
+            url = "https://dummy.invalid/"
+            count = m.MAX_TASKS
+
+            def request(self, *args, **kw):
+                row = ("<d:response><d:href>/l/t.ics</d:href><c:calendar-data>" +
+                       SAMPLE + "</c:calendar-data></d:response>")
+                body = ('<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' +
+                        row * self.count + "</d:multistatus>")
+                return 207, {}, body.encode()
+        report = Report()
+        self.assertEqual(len(m.list_tasks(report)), m.MAX_TASKS)
+        report.count += 1
+        with self.assertRaises(m.Fail):
+            m.list_tasks(report)
+
+    def test_412_between_get_and_put(self):
+        from unittest.mock import patch
+        import urllib.error
+        dav = m.Dav("https://dav.example/caldav/MzU/", "u", "p")
+        rejected = urllib.error.HTTPError("https://dav.example", 412, "changed", {}, None)
+        with patch.object(m, "fetch", return_value=(SAMPLE, '"e1"')), \
+                patch.object(m.urllib.request, "urlopen", side_effect=rejected) as request, \
+                self.assertRaises(m.Fail) as cm:
+            m.update_task(dav, args(summary="mine"))
+        self.assertEqual(cm.exception.kind, "conflict")
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(request.call_args.args[0].get_header("If-match"), '"e1"')
+
+    def test_clipped_notes_and_raw_fields_survive_rename(self):
+        notes = "é" * 8100
+        due = "DUE;TZID=Europe/Madrid:20261215T101500"
+        source = SAMPLE.replace("Line one\\nLine two", notes).replace(
+            "DUE;VALUE=DATE:20261215", due).replace("PRIORITY:5", "PRIORITY:3")
+        with FakeServer(source) as s:
+            self.assertTrue(m.task_from_ics(HREF, "", source)["descriptionClipped"])
+            with self.assertRaises(m.Fail):
+                m.update_task(None, args(description=""))
+            self.assertFalse(s.puts)
+            m.update_task(None, args(summary="mine"))
+            for line in ("DESCRIPTION:" + notes, due, "PRIORITY:3", "BEGIN:VALARM"):
+                self.assertIn(line, m.unfold(s.puts[0][1]))
 
 
 class Operations(unittest.TestCase):
@@ -545,7 +602,7 @@ _orig_list = m.list_tasks
 
 
 def store_list(dav):
-    return m.link_children([m.task_from_ics(h, "", ics) for h, ics in dav.items.items()])
+    return m.link_children([m.task_from_ics(h, '"e"', ics) for h, ics in dav.items.items()])
 
 
 def tree():
@@ -559,6 +616,11 @@ def tree():
         "/l/c2.ics": vtodo("c2", "Child 2", ["RELATED-TO:p"], done=True),
         "/l/x.ics": vtodo("x", "Other"),
     }
+
+
+def parent_args(**kw):
+    scope = {"/l/" + uid + ".ics": '"e"' for uid in ("c1", "c2", "g1")}
+    return args(href="/l/p.ics", etag='"e"', scope=scope, **kw)
 
 
 class Subtasks(unittest.TestCase):
@@ -600,7 +662,7 @@ class Subtasks(unittest.TestCase):
 
     def test_toggle_children_completes_open_descendants(self):
         with Store(tree()) as st:
-            m.toggle_task(st, types.SimpleNamespace(href="/l/p.ics", children=True))
+            m.toggle_task(st, parent_args(children=True))
             ts = st.tasks()
         self.assertTrue(all(ts[u]["done"] for u in ("p", "c1", "g1", "c2")))
         self.assertFalse(ts["x"]["done"])
@@ -609,7 +671,7 @@ class Subtasks(unittest.TestCase):
 
     def test_toggle_without_children_only_parent(self):
         with Store(tree()) as st:
-            m.toggle_task(st, types.SimpleNamespace(href="/l/p.ics", children=False))
+            m.toggle_task(st, parent_args(children=False))
             ts = st.tasks()
         self.assertTrue(ts["p"]["done"])
         self.assertFalse(ts["c1"]["done"])
@@ -619,28 +681,72 @@ class Subtasks(unittest.TestCase):
         items["/l/p.ics"] = vtodo("p", "Parent", done=True)
         items["/l/c1.ics"] = vtodo("c1", "Child 1", ["RELATED-TO:p"], done=True)
         with Store(items) as st:
-            m.toggle_task(st, types.SimpleNamespace(href="/l/p.ics", children=True))
+            m.toggle_task(st, parent_args(children=True))
             ts = st.tasks()
         self.assertFalse(ts["p"]["done"])
         self.assertTrue(ts["c1"]["done"])
 
     def test_delete_cascade_leaves_first(self):
         with Store(tree()) as st:
-            m.delete_task(st, types.SimpleNamespace(href="/l/p.ics", cascade=True))
+            m.delete_task(st, parent_args(cascade=True))
         self.assertEqual(st.deleted, ["/l/g1.ics", "/l/c1.ics", "/l/c2.ics", "/l/p.ics"])
         self.assertEqual(list(st.items), ["/l/x.ics"])
 
     def test_delete_without_cascade_only_parent(self):
         with Store(tree()) as st:
-            m.delete_task(st, types.SimpleNamespace(href="/l/p.ics", cascade=False))
+            m.delete_task(st, parent_args(cascade=False))
         self.assertEqual(st.deleted, ["/l/p.ics"])
 
     def test_delete_cascade_stops_on_conflict(self):
         with Store(tree(), conflict_on={"/l/c1.ics"}) as st, self.assertRaises(m.Fail) as cm:
-            m.delete_task(st, types.SimpleNamespace(href="/l/p.ics", cascade=True))
+            m.delete_task(st, parent_args(cascade=True))
         self.assertEqual(cm.exception.kind, "conflict")
         self.assertEqual(st.deleted, ["/l/g1.ics"])  # stopped before c1; parent kept
         self.assertIn("/l/p.ics", st.items)
+
+    def test_changed_scope_never_writes(self):
+        for key, value in (("etag", '"stale"'), ("scope", {}), ("scope", {"/l/g1.ics": '"past"'})):
+            with Store(tree()) as st:
+                arg = parent_args(cmd="delete", cascade=True)
+                setattr(arg, key, value)
+                result = m.operation_result(st, arg)
+                self.assertEqual((result["kind"], result["confirmed"]), ("conflict", 0))
+                self.assertFalse(st.deleted)
+
+    def test_partial_completion_keeps_parent_open(self):
+        with Store(tree()) as st:
+            put = m.put
+
+            def stop(dav, href, *rest):
+                if href == "/l/c1.ics":
+                    raise m.Fail("conflict", "changed")
+                put(dav, href, *rest)
+            m.put = stop
+            result = m.operation_result(st, parent_args(cmd="toggle", children=True))
+            self.assertEqual(st.puts, ["/l/g1.ics"])
+            self.assertFalse(st.tasks()["p"]["done"])
+            self.assertEqual((result["confirmed"], result["refreshed"]), (1, True))
+
+    def test_delete_preserves_failure_if_refresh_fails(self):
+        from unittest.mock import patch
+        with Store(tree(), conflict_on={"/l/c1.ics"}) as st, patch.object(
+                m, "list_tasks", side_effect=[store_list(st), m.Fail("network", "offline")]):
+            result = m.operation_result(st, parent_args(cmd="delete", cascade=True))
+            self.assertEqual(st.deleted, ["/l/g1.ics"])
+            self.assertEqual((result["confirmed"], result["kind"]), (1, "conflict"))
+            self.assertFalse(result["refreshed"])
+            self.assertEqual(result["refreshError"], "offline")
+
+    def test_lost_delete_response_is_unknown(self):
+        with Store(tree()) as st:
+            def timeout(*args):
+                st.writing = True
+                raise m.Fail("network", "timeout")
+            st.request = timeout
+            result = m.operation_result(st, parent_args(cmd="delete", cascade=False))
+            self.assertTrue(result["unknown"])
+            self.assertEqual(result["confirmed"], 0)
+            self.assertTrue(result["refreshed"])
 
     def test_cli_flags_parse(self):
         seen = {}
@@ -654,8 +760,8 @@ class Subtasks(unittest.TestCase):
             import contextlib, io
             with contextlib.redirect_stdout(io.StringIO()):
                 conn = ["--url", "https://h/l/", "--user-entry", "u", "--pass-entry", "p"]
-                m.main(conn + ["toggle", "--href", "/l/p.ics", "--children"])
-                m.main(conn + ["delete", "--href", "/l/p.ics", "--cascade"])
+                m.main(conn + ["toggle", "--href", "/l/p.ics", "--etag", '"e"', "--children"])
+                m.main(conn + ["delete", "--href", "/l/p.ics", "--etag", '"e"', "--cascade"])
                 m.main(conn + ["create", "--summary", "s", "--parent", "p"])
         finally:
             m.Dav, m.pass_show, m.toggle_task, m.delete_task, m.create_task = orig
