@@ -30,8 +30,8 @@ import uuid
 HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts", "caldav-tasks")
 SRC_URL = "https://dav.mailbox.org/caldav/MzU/"
 SRC_USER, SRC_PASS = "MAILBOX/MAILBOX_USER", "MAILBOX/MAILBOX_CALDAV_PASSWORD"
-DST_URL = "https://radicale.gerbil-matrix.ts.net/jerid/2658216984933289502/"
-DST_USER, DST_PASS = "SELFHOSTED/RADICALE_USER", "SELFHOSTED/RADICALE_PASS"
+DST_URL = "https://radicale.example.ts.net/user/tasks/"
+DST_USER, DST_PASS = "caldav/user", "caldav/password"
 MARK = "X-MIGRATED-FROM"
 
 

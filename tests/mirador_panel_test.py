@@ -261,9 +261,7 @@ class PanelTest(Harness):
         self.assertIn("▸ [ ] ▮▮    Submit", h.text())  # 2-col fold gutter before titles
         h.key("Space", text=" ")
         h.drain(until=lambda f: f["counter"] == "3 open")
-        self.assertIn(["--url", URL, "--user-entry",
-                       "SELFHOSTED/RADICALE_USER", "--pass-entry", "SELFHOSTED/RADICALE_PASS",
-                       "toggle", "--href", "/caldav/MzU/t2.ics"], self.calls())
+        self.assertIn(["--url", URL, "toggle", "--href", "/caldav/MzU/t2.ics"], self.calls())
         h.key("d")
         self.assertIn("Old thing", h.text())
         self.assertIn("[x]", h.text())
@@ -352,8 +350,8 @@ class PanelTest(Harness):
 
     def test_auth_failure_is_explained(self):
         h = self.start(fail="auth")
-        f = h.drain(until=lambda f: "pass" in h.text(f))
-        self.assertIn("GPG locked", h.text())
+        f = h.drain(until=lambda f: "saved login" in h.text(f))
+        self.assertIn("D unlocks", h.text())
         self.assertEqual(f["counter"], "offline")
 
     def test_unsafe_config_is_refused(self):
@@ -361,8 +359,26 @@ class PanelTest(Harness):
                                "refresh_minutes": 0})
         self.synced()
         self.assertIn("Ignored unsafe config: url, user_entry", h.text())
+        # Nothing usable is passed, so the helper reads its own settings file.
         first = self.calls()[0]
-        self.assertEqual(first[first.index("--url") + 1], "")  # unsafe value refused; no default server
+        self.assertNotIn("--url", first)
+        self.assertNotIn("--user-entry", first)
+
+    def test_no_connection_in_mirador_config_uses_the_plugin_settings(self):
+        h = self.start(config={})
+        self.synced()
+        first = self.calls()[0]
+        self.assertNotIn("--url", first)
+        self.assertNotIn("--user-entry", first)
+        self.assertNotIn("--config", first)
+
+    def test_an_alternate_settings_file_is_passed_through(self):
+        h = self.start(config={"config": "~/.config/omarchy/caldav-tasks.json"})
+        self.synced()
+        first = self.calls()[0]
+        self.assertIn("--config", first)
+        self.assertTrue(first[first.index("--config") + 1].endswith("/.config/omarchy/caldav-tasks.json"))
+        self.assertNotIn("--url", first)
 
     def test_tiny_and_wide_tiles(self):
         h = self.start()

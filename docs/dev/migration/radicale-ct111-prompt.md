@@ -1,6 +1,6 @@
 # Prompt: deploy Radicale on CT 111 (for the Proxmox-host agent)
 
-**Description:** Deploy a Radicale CalDAV server as a Docker Compose stack inside Proxmox LXC container 111 (`core-services`). Expose it on the tailnet at `https://radicale.gerbil-matrix.ts.net/` through the TSDProxy already running there. It replaces Mailbox.org as the backend for Tasks.org on Android and the Omarchy tasks plugin, because Radicale keeps subtask links (`RELATED-TO`) and Mailbox.org drops them.
+**Description:** Deploy a Radicale CalDAV server as a Docker Compose stack inside Proxmox LXC container 111 (`core-services`). Expose it on the tailnet at `https://radicale.example.ts.net/` through the TSDProxy already running there. It replaces Mailbox.org as the backend for Tasks.org on Android and the Omarchy tasks plugin, because Radicale keeps subtask links (`RELATED-TO`) and Mailbox.org drops them.
 
 ---
 
@@ -10,7 +10,7 @@ You are working on the Proxmox host. Deploy a Radicale CalDAV/CardDAV server ins
 
 ### Context
 
-- CT 111 runs several Docker Compose services. All of them reach the tailnet `gerbil-matrix.ts.net` through **TSDProxy** (almeidapaulopt/tsdproxy), which watches Docker labels and issues TLS certificates. Don't install Tailscale, Caddy, nginx, or a Tailscale sidecar for this service.
+- CT 111 runs several Docker Compose services. All of them reach the tailnet `example.ts.net` through **TSDProxy** (almeidapaulopt/tsdproxy), which watches Docker labels and issues TLS certificates. Don't install Tailscale, Caddy, nginx, or a Tailscale sidecar for this service.
 - Purpose: a private task server. Tasks.org (Android) and a desktop CalDAV client will sync VTODOs to it, including subtasks (`RELATED-TO;RELTYPE=PARENT`). Radicale stores each item as a plain `.ics` file and keeps properties as written.
 - Access: tailnet only. Don't publish ports on the host or the LAN, and don't enable Tailscale Funnel.
 
@@ -70,7 +70,7 @@ services:
       - ./config:/config:ro
     labels:
       tsdproxy.enable: "true"
-      tsdproxy.name: "radicale"                 # → https://radicale.gerbil-matrix.ts.net
+      tsdproxy.name: "radicale"                 # → https://radicale.example.ts.net
       tsdproxy.port.1: "443/https:5232/http"
       tsdproxy.identity_headers: "false"        # Radicale does its own Basic auth
       tsdproxy.dash.label: "Radicale"
@@ -113,7 +113,7 @@ Content-Security-Policy = default-src 'self'; object-src 'none'
 `config/users`: **don't pick or store a password yourself.** Create the file empty with `chmod 600`, then give the user the command to run interactively in the stack folder (it prompts for the password, so it never lands in shell history or your transcript):
 
 ```sh
-docker run --rm -it httpd:2.4-alpine htpasswd -nB jerid > config/users
+docker run --rm -it httpd:2.4-alpine htpasswd -nB user > config/users
 chmod 600 config/users
 ```
 
@@ -124,8 +124,8 @@ chmod 600 config/users
 1. After the user confirms `config/users` exists: `docker compose up -d`, then `docker compose logs radicale` should show it listening on `0.0.0.0:5232` with no errors.
 2. `docker inspect --format '{{.State.Health.Status}}' radicale` should report `healthy`.
 3. TSDProxy logs show a proxy created for `radicale`, and a tailnet node `radicale` appears.
-4. From CT 111 or any tailnet device: `curl -sI https://radicale.gerbil-matrix.ts.net/` gives a valid TLS certificate and a 200/302 from Radicale.
-5. Auth passes through the proxy: `curl -s -o /dev/null -w '%{http_code}\n' -X PROPFIND https://radicale.gerbil-matrix.ts.net/jerid/` returns **401** without credentials. With `-u jerid` (prompts for the password) it should return **207**. If an authenticated request still gets 401, TSDProxy isn't forwarding the `Authorization` header; report that instead of working around it.
+4. From CT 111 or any tailnet device: `curl -sI https://radicale.example.ts.net/` gives a valid TLS certificate and a 200/302 from Radicale.
+5. Auth passes through the proxy: `curl -s -o /dev/null -w '%{http_code}\n' -X PROPFIND https://radicale.example.ts.net/user/` returns **401** without credentials. With `-u user` (prompts for the password) it should return **207**. If an authenticated request still gets 401, TSDProxy isn't forwarding the `Authorization` header; report that instead of working around it.
 
 ### Step 4 – Backups
 

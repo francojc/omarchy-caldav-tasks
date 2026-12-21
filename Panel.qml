@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as QQC
+import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
@@ -28,8 +29,9 @@ Panel {
 
   // ---- settings (shell.json inline entry) ---------------------------------
   readonly property string collectionUrl: String(setting("collectionUrl", ""))
-  readonly property string userEntry: String(setting("userPassEntry", "SELFHOSTED/RADICALE_USER"))
-  readonly property string passEntry: String(setting("passwordPassEntry", "SELFHOSTED/RADICALE_PASS"))
+  // Only used until a settings file exists (2.x installs).
+  readonly property string userEntry: String(setting("userPassEntry", ""))
+  readonly property string passEntry: String(setting("passwordPassEntry", ""))
   // Background refresh for the bar count. 0 turns it off; the panel still
   // syncs whenever it opens.
   readonly property int refreshMinutes: Math.max(0, Math.min(1440, Number(setting("refreshMinutes", 15)) || 0))
@@ -59,6 +61,22 @@ Panel {
   }
 
   property bool showDone: setting("showCompleted", false) === true
+  readonly property string badgeMode: String(setting("badge", "due"))
+  // Where the helper script and the mirador panel sit, as absolute paths.
+  readonly property string miradorCommand: Model.miradorCommand(root.helperPath)
+  readonly property string miradorSnippet: root.miradorCommand === "" ? ""
+    : "[[plugins]]\nid = \"tasks\"\ncommand = [\"python3\", \"-I\", \"" + root.miradorCommand + "\"]\n\n[plugins.config]\nrefresh_minutes = 15"
+  // Optional: mirror tasks into a folder calinator reads as a read-only
+  // calendar. Off unless the setting says otherwise.
+  readonly property bool mirrorTasks: setting("calinatorMirror", false) === true
+  readonly property string mirrorScript: Model.scriptPath(root.helperPath, "calinator-mirror")
+  readonly property string mirrorFolder: {
+    var base = Quickshell.env("XDG_DATA_HOME") || (Quickshell.env("HOME") + "/.local/share")
+    return base + "/omarchy/caldav-tasks/calinator"
+  }
+  readonly property string mirrorAccountCommand: "calinator accounts add vdir " + root.mirrorFolder
+  property string mirrorNotice: ""
+  property string mirrorError: ""
   // Folded parents, by UID. In memory only: a refresh keeps it, a shell
   // restart clears it.
   property var collapsed: ({})
@@ -70,8 +88,27 @@ Panel {
   readonly property int todayCount: tally.today
   readonly property int doneCount: tasks.length - openCount
 
-  // ---- UI state -----------------------------------------------------------
-  property string mode: "list"          // "list" | "form"
+  // ---- settings (connection file, keyring, display prefs) -----------------
+  property string settingsSection: "connection"   // connection | display | terminal | checks
+  property bool settingsBusy: false
+  property string settingsError: ""
+  property string settingsNotice: ""
+  property string formUrl: ""
+  property string formUser: ""
+  property string formAuth: "auto"
+  property string formUserEntry: ""
+  property string formPassEntry: ""
+  property bool passwordTyped: false      // a password was typed, not yet saved
+  property bool hasSavedPassword: false   // one is in the keyring or the file
+  property bool keyringAvailable: false
+  property string configPath: ""
+  property bool configExists: false      // there is a settings file to obey
+  property var listChoices: []
+  // The secret on its way to a helper process on stdin; cleared as it goes.
+  property string pendingSecret: ""
+
+  property string mode: "list"          // "list" | "form" | "settings"
+  readonly property bool textMode: root.mode === "form" || root.mode === "settings"
   property int cursorIndex: 0
   property string confirmHref: ""
   property string confirmSummary: ""
@@ -153,6 +190,8 @@ Panel {
       root.authFailed = false
       root.doctorReport = null
       if (root.pendingKind === "save") root.mode = "list"
+      // The tasks just came off the server; the mirror is one more step.
+      if (root.mirrorTasks && root.pendingKind === "list") runMirror()
     } else {
       root.authFailed = r.kind === "auth"
       root.errorKind = r.kind
@@ -169,11 +208,21 @@ Panel {
     run(["list"], "list")
   }
 
+  // Task commands. Once a settings file exists it holds the connection, and
+  // the shell.json values would only shadow it; without one, the old
+  // collectionUrl / pass entries are passed through, as 2.x did.
   function baseArgs() {
-    return ["python3", "-I", root.helperPath,
-            "--url", root.collectionUrl,
-            "--user-entry", root.userEntry,
-            "--pass-entry", root.passEntry]
+    var args = helperBase()
+    if (!root.configExists) {
+      args = args.concat(["--url", root.collectionUrl,
+                          "--user-entry", root.userEntry,
+                          "--pass-entry", root.passEntry])
+    }
+    return args
+  }
+
+  function helperBase() {
+    return ["python3", "-I", root.helperPath]
   }
 
   function runDoctor() {
@@ -187,17 +236,26 @@ Panel {
   // for the GPG passphrase, so it also unlocks pass for the session. A sync
   // follows when the panel next opens.
   function openDoctorTerminal() {
-    var cmd = Model.doctorCommand(root.helperPath, root.collectionUrl, root.userEntry, root.passEntry)
+    var cmd = root.configExists
+      ? Model.doctorCommandPlain(root.helperPath)
+      : Model.doctorCommand(root.helperPath, root.collectionUrl, root.userEntry, root.passEntry)
     if (!cmd) { root.errorText = strings.t("setup.badSettings"); return }
     root.close()
     root.lastSync = 0
     Util.execArgv(["omarchy-launch-floating-terminal-with-presentation", cmd])
   }
 
-  // Writes the collection the check found into this widget's shell.json
-  // entry, the same way the built-in panels persist a setting.
+  // A settings file means the connection lives there: open the settings on
+  // the suggested list and let the user confirm it. Before one exists, keep
+  // the 2.x behaviour and write collectionUrl into shell.json.
   function useSuggestedUrl() {
     if (!root.doctorReport || !root.doctorReport.suggestedUrl) return
+    if (root.configExists) {
+      root.formUrl = root.doctorReport.suggestedUrl
+      root.listChoices = root.doctorReport.suggestions || []
+      root.openSettings("connection")
+      return
+    }
     var entry = { id: root.moduleName }
     for (var k in root.settings) if (k !== "id") entry[k] = root.settings[k]
     entry.collectionUrl = root.doctorReport.suggestedUrl
@@ -213,6 +271,299 @@ Panel {
     root.doctorReport = null
     refresh()
   }
+
+  // ---- settings -----------------------------------------------------------
+  // Opening the settings loads the connection file once; the panel also does
+  // it quietly at startup, so it knows whether shell.json values still apply.
+  function loadConfig(quiet) {
+    if (configShowProc.running) return
+    if (!quiet) root.settingsBusy = true
+    configShowProc.command = helperBase().concat(["config", "show"])
+    configShowProc.running = true
+  }
+
+  function finishConfigShow(text) {
+    root.settingsBusy = false
+    var cfg = Model.parseConfig(text)
+    if (!cfg.ok) {
+      root.configExists = false
+      if (root.mode === "settings") root.settingsError = cfg.error || strings.t("settings.helperFailed")
+      return
+    }
+    root.configExists = cfg.exists
+    root.configPath = cfg.exists ? cfg.path : ""
+    root.keyringAvailable = cfg.keyringAvailable
+    root.hasSavedPassword = cfg.keyringFound || cfg.hasFilePassword || (cfg.userEntry !== "" && cfg.passEntry !== "")
+    if (cfg.url !== "") {
+      root.formUrl = cfg.url
+      root.formUser = cfg.username
+      root.formAuth = cfg.auth
+      root.formUserEntry = cfg.userEntry
+      root.formPassEntry = cfg.passEntry
+    }
+  }
+
+  function openSettings(section) {
+    root.mode = "settings"
+    root.settingsSection = section || "connection"
+    root.settingsError = ""
+    root.settingsNotice = ""
+    if (!root.configExists && root.formUrl === "" && root.collectionUrl !== "") {
+      // 2.x left the connection in shell.json: show it so one save moves it.
+      root.formUrl = root.collectionUrl
+      root.formUserEntry = root.userEntry
+      root.formPassEntry = root.passEntry
+      root.formAuth = (root.userEntry !== "" && root.passEntry !== "") ? "pass" : "auto"
+    }
+    loadConfig(false)
+    Qt.callLater(function() {
+      var c = panel.loadedContent
+      if (c && c.settingsView) c.settingsView.focusFirst()
+    })
+  }
+
+  function openSection(name) {
+    root.settingsSection = name
+    root.settingsError = ""
+    root.settingsNotice = ""
+    if (name === "checks") root.runDoctor()
+    Qt.callLater(function() {
+      var c = panel.loadedContent
+      if (c && c.settingsView) c.settingsView.focusFirst()
+    })
+  }
+
+  function closeSettings() {
+    root.pendingSecret = ""
+    root.settingsBusy = false
+    root.settingsError = ""
+    root.settingsNotice = ""
+    root.mode = "list"
+    Qt.callLater(function() { if (panel.loadedContent) panel.loadedContent.forceActiveFocus() })
+  }
+
+  // Save = test, then keep only what passed: a wrong address never replaces a
+  // working one. The password itself goes on stdin, never on argv.
+  function saveConnection(secret) {
+    if (root.settingsBusy) return
+    var problem = Model.connectionProblem({
+      url: root.formUrl, username: root.formUser, auth: root.formAuth,
+      userEntry: root.formUserEntry, passEntry: root.formPassEntry
+    })
+    if (problem !== "") {
+      root.settingsError = strings.t(problem)
+      root.settingsNotice = ""
+      return
+    }
+    var typed = root.formAuth !== "pass" && String(secret || "") !== ""
+    var form = {
+      url: root.formUrl, username: root.formUser, auth: root.formAuth,
+      userEntry: root.formUserEntry, passEntry: root.formPassEntry,
+      password: typed
+    }
+    root.settingsError = ""
+    root.settingsNotice = ""
+    root.settingsBusy = true
+    root.pendingSecret = typed ? String(secret) : ""
+    configSaveProc.stdinEnabled = typed
+    configSaveProc.command = helperBase().concat(Model.configSetArgs(form, true))
+    configSaveProc.running = true
+  }
+
+  function finishSave(text) {
+    root.settingsBusy = false
+    root.pendingSecret = ""
+    var r = Model.parseTest(text)
+    if (!r.ok) {
+      root.settingsError = r.error !== "" ? r.error : strings.t("settings.helperFailed")
+      if (r.fix !== "") root.settingsError += "  " + r.fix
+      return
+    }
+    root.settingsError = ""
+    root.settingsNotice = r.collection !== "" ? strings.t("settings.saved").arg(r.collection)
+      : strings.t("settings.savedPlain")
+    root.passwordTyped = false
+    root.hasSavedPassword = true
+    root.configExists = true
+    if (r.suggestedUrl !== "" && r.suggestions.length > 0) root.listChoices = r.suggestions
+    loadConfig(true)
+    root.lastSync = 0
+    root.refresh()
+    Qt.callLater(function() {
+      var c = panel.loadedContent
+      if (c && c.settingsView) c.settingsView.clearFields()
+    })
+  }
+
+  function findLists(secret) {
+    if (root.settingsBusy) return
+    var typed = String(secret || "")
+    var raw = String(root.formUrl || "").trim()
+    if (raw === "" || Model.normalizeUrl(raw) === "") {
+      root.settingsError = strings.t(raw === "" ? "settings.needUrl" : "settings.badUrl")
+      root.settingsNotice = ""
+      return
+    }
+    root.settingsError = ""
+    root.settingsNotice = ""
+    root.listChoices = []
+    root.settingsBusy = true
+    root.pendingSecret = typed
+    listsProc.stdinEnabled = typed !== ""
+    listsProc.command = helperBase().concat(Model.listsArgs({
+      url: root.formUrl, username: root.formUser, password: typed !== ""
+    }))
+    listsProc.running = true
+  }
+
+  function finishLists(text) {
+    root.settingsBusy = false
+    root.pendingSecret = ""
+    var r = Model.parseLists(text)
+    root.listChoices = r.lists
+    if (!r.ok) {
+      root.settingsError = r.error !== "" ? r.error : strings.t("settings.helperFailed")
+      return
+    }
+    root.settingsError = ""
+    root.settingsNotice = r.lists.length === 0 ? strings.t("settings.noLists")
+      : strings.tn("settings.listsFound", r.lists.length).arg(Commons.I18n.formatNumber(r.lists.length))
+  }
+
+  function chooseList(url) {
+    if (!url) return
+    root.formUrl = url
+    root.saveConnection("")
+  }
+
+  // Widget preferences stay in shell.json, where the bar and its settings
+  // panel already read them.
+  function persistSetting(key, value) {
+    var entry = { id: root.moduleName }
+    for (var k in root.settings) if (k !== "id") entry[k] = root.settings[k]
+    entry[key] = value
+    root.settings = entry
+    if (root.hostWidget && "settings" in root.hostWidget) root.hostWidget.settings = entry
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, entry)
+  }
+
+  function applyPrefs(badge, minutes, showCompleted) {
+    var entry = { id: root.moduleName }
+    for (var k in root.settings) if (k !== "id") entry[k] = root.settings[k]
+    if (badge !== undefined && badge !== "") entry.badge = String(badge)
+    entry.refreshMinutes = Math.max(0, Math.min(1440, Number(minutes) || 0))
+    entry.showCompleted = showCompleted === true
+    root.showDone = entry.showCompleted
+    root.settings = entry
+    if (root.hostWidget && "settings" in root.hostWidget) root.hostWidget.settings = entry
+    if (root.bar && root.bar.shell && typeof root.bar.shell.updateEntryInline === "function")
+      root.bar.shell.updateEntryInline(root.moduleName, entry)
+  }
+
+  function setMirror(on) {
+    persistSetting("calinatorMirror", on === true)
+    if (on === true) runMirror()
+    else { root.mirrorNotice = ""; root.mirrorError = "" }
+  }
+
+  // Writes the mirror folder calinator reads. One helper call, no watching.
+  function runMirror() {
+    if (mirrorProc.running || root.mirrorScript === "") return
+    root.mirrorNotice = ""
+    root.mirrorError = ""
+    mirrorProc.command = ["python3", "-I", root.mirrorScript]
+    mirrorProc.running = true
+  }
+
+  function finishMirror(text) {
+    var r = Model.parseMirror(text)
+    if (r.ok) {
+      root.mirrorError = ""
+      root.mirrorNotice = strings.t("settings.mirrorWrote")
+        .arg(Commons.I18n.formatNumber(r.written)).arg(Commons.I18n.formatNumber(r.removed))
+    } else {
+      root.mirrorNotice = ""
+      root.mirrorError = r.error !== "" ? r.error : strings.t("settings.helperFailed")
+    }
+  }
+
+  // wl-copy reads the text on stdin, so a copied command never shows in ps.
+  function copyText(text) {
+    var value = String(text || "")
+    if (value === "") return
+    textCopier.text = value
+    textCopier.stdinEnabled = true
+    textCopier.running = true
+  }
+
+  Process {
+    id: configShowProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishConfigShow(text)
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("caldav-tasks config:", line) }
+    }
+  }
+
+  Process {
+    id: configSaveProc
+    stdinEnabled: false
+    onStarted: {
+      if (root.pendingSecret !== "") write(root.pendingSecret + "\n")
+      root.pendingSecret = ""
+      stdinEnabled = false
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishSave(text)
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("caldav-tasks config:", line) }
+    }
+  }
+
+  Process {
+    id: listsProc
+    stdinEnabled: false
+    onStarted: {
+      if (root.pendingSecret !== "") write(root.pendingSecret + "\n")
+      root.pendingSecret = ""
+      stdinEnabled = false
+    }
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishLists(text)
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("caldav-tasks config:", line) }
+    }
+  }
+
+  Process {
+    id: mirrorProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: root.finishMirror(text)
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("calinator-mirror:", line) }
+    }
+  }
+
+  Process {
+    id: textCopier
+    property string text: ""
+    command: ["wl-copy"]
+    onStarted: {
+      write(textCopier.text)
+      textCopier.stdinEnabled = false
+    }
+  }
+
+  Component.onCompleted: loadConfig(true)
 
   Process {
     id: doctorProc
@@ -499,10 +850,13 @@ Panel {
       property alias titleField: titleField
       property alias dueField: dueField
       property alias notesField: notesField
+      property alias settingsView: settingsView
 
       anchors.fill: parent
-      implicitHeight: root.mode === "form" ? formColumn.implicitHeight : listColumn.implicitHeight
-      blocked: root.mode === "form"
+      implicitHeight: root.mode === "settings" ? settingsView.implicitHeight
+        : root.mode === "form" ? formColumn.implicitHeight
+        : listColumn.implicitHeight
+      blocked: root.textMode
 
       onMoveRequested: function(dx, dy) {
         if (root.confirmHref || root.setupProblem) return
@@ -522,7 +876,8 @@ Panel {
       }
       onDeleteRequested: if (!root.confirmHref) root.askDelete(root.currentTask())
       onCloseRequested: {
-        if (root.confirmHref) root.cancelDelete()
+        if (root.mode === "settings") root.closeSettings()
+        else if (root.confirmHref) root.cancelDelete()
         else root.close()
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
@@ -538,7 +893,8 @@ Panel {
           else if (t === "r") root.recheck()
           return
         }
-        if (t === "n" || t === "a") root.startCreate()
+        if (t === "," ) root.openSettings("connection")
+        else if (t === "n" || t === "a") root.startCreate()
         else if (t === "s") root.startSubtask(root.currentTask())
         else if (t === "e") root.startEdit(root.currentTask())
         else if (t === "r") root.refresh()
@@ -593,6 +949,12 @@ Panel {
               tooltipText: root.showDone ? strings.t("panel.hideDone") : strings.tn("panel.showDone", root.doneCount).arg(Commons.I18n.formatNumber(root.doneCount))
               horizontalPadding: Style.space(6)
               onClicked: root.showDone = !root.showDone
+            }
+            Button {
+              iconText: "󰒓"
+              tooltipText: strings.t("settings.open")
+              horizontalPadding: Style.space(6)
+              onClicked: root.openSettings("connection")
             }
             Button {
               iconText: "󰑐"
@@ -1129,6 +1491,14 @@ Panel {
             }
           }
         }
+      }
+
+      // ================= SETTINGS =================
+      SettingsView {
+        id: settingsView
+        panelRoot: root
+        visible: root.mode === "settings"
+        width: parent.width
       }
     }
   }

@@ -1,5 +1,36 @@
 # Changelog
 
+## 3.0.0 – 2026-12-21
+
+Public release. The plugin is now installable and configurable by anyone with a CalDAV server, without a password store and without a command line.
+
+### Added
+
+- **Settings view**, opened from the gear in the panel or `,`: connection (where the password lives, server address, username, masked password with reveal, **Find my task lists**, **Save and test**), bar preferences (count, refresh, completed), terminal-app setup, and the setup check — in the panel, in place of `omarchy bar set` and hand-editing `pass`.
+- **Credential sources**: the system keyring (`secret-tool`), the plugin's own settings file (mode 600), or `pass` entries. The password reaches the helper on **stdin** (`--password-stdin`), is tested before anything is written, and a failed test writes nothing. `tests/config_test.py` fails if a secret ever appears on argv.
+- Helper: `config show` (secret redacted), `config set --url --username [--password-stdin] [--auth …] [--test]`, `config test`, `lists` (finds the server's VTODO collections), `export --to DIR`. The connection lives in `~/.config/omarchy/caldav-tasks.json` (atomic write, mode 600).
+- `scripts/calinator-mirror`: writes open, dated tasks as all-day events into a vdir folder calinator reads as a read-only calendar. Opt-in (`calinatorMirror`, off by default), set up from the settings view.
+- `LICENSE` (MIT), `CONTRIBUTING.md`, a CI workflow (offline tests on Python 3.9 and 3.12, helper compilation, manifest and translation checks), and `docs/dev/` for the design notes.
+
+### Changed
+
+- **Connection** moved out of `shell.json` into the settings file; `shell.json` keeps only what the bar shows (`badge`, `refreshMinutes`, `showCompleted`, `calinatorMirror`).
+- `doctor` is **source-aware**: keyring checks for a keyring setup, a permissions check for a file setup, the `pass`/GPG battery only when `pass` is the source. Its fixes point at the settings view instead of printing `omarchy bar set …` and `pass insert …`.
+- The mirador tile reads the same settings file: no address, username or pass entry in mirador's config any more (overrides still work, and `config` names another settings file).
+- "Use this list" from the setup card opens the settings on the suggested list instead of writing `collectionUrl`.
+- README rewritten for a public install; errors and tooltips no longer mention `pass` on every path.
+- Spanish and English strings for everything new.
+
+### Removed (BREAKING)
+
+- The two hard-coded default `pass` entries. `userPassEntry` / `passwordPassEntry` now default to empty.
+- `omarchy bar set … collectionUrl` as the only way to connect (it still works, as an override, for scripts and 2.x installs).
+
+### Notes
+
+- **2.x installs keep working**: with no settings file, the helper still reads `collectionUrl` and the two pass entries from `shell.json`, and the settings view pre-fills the form from them. Opening the settings once and pressing **Save and test** migrates the connection.
+- Network behaviour is unchanged: HTTPS to the configured collection only, 20 s timeout, 8 MiB cap, ≤1000 tasks.
+
 ## 2.1.0 – 2026-12-19
 
 ### Added
@@ -18,7 +49,7 @@
 
 - Renamed to **CalDAV Tasks**: plugin id `jeridf.mailbox-tasks` → `jeridf.caldav-tasks`, repo `omarchy-mailbox-tasks` → `omarchy-caldav-tasks`, helper `scripts/mbx-tasks` → `scripts/caldav-tasks`. It installs as a new plugin; see *Upgrading from 1.x* in the README for the steps (bar entry, IPC target, mirador config).
 - No default `collectionUrl` (it was a Mailbox.org URL). Unset, the helper returns a `setup` error and `doctor` says what to set.
-- Default `pass` entries are now `SELFHOSTED/RADICALE_USER` / `SELFHOSTED/RADICALE_PASS`.
+- Default `pass` entries are now the author's own store paths (`SELFHOSTED/RADICALE_*`).
 - mirador: `url` in `[plugins.config]` is required; suggested plugin id `tasks`; the test helper's env var is `MIRADOR_TASKS_HELPER`.
 
 ### Why

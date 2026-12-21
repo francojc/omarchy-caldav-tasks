@@ -16,7 +16,7 @@ Plugin: `~/.config/omarchy/plugins/jeridf.mailbox-tasks/` (v1.2.0, repo `francoj
 | Topic | Decision |
 | --- | --- |
 | Backend | Self-hosted Radicale, Docker Compose on Proxmox CT 111 |
-| Access | Tailscale only; HTTPS via the existing TSDProxy on CT 111 (`core-services.gerbil-matrix.ts.net`), set up with Docker labels |
+| Access | Tailscale only; HTTPS via the existing TSDProxy on CT 111 (`core-services.example.ts.net`), set up with Docker labels |
 | Migration | Move tasks in Tasks.org on the phone (no script); Mailbox.org list stays as an archive until verified |
 | Plugin identity | Full rename → `jeridf.caldav-tasks`, repo `francojc/omarchy-caldav-tasks` |
 | Subtask scope | Indented display + progress, add subtask, collapse/expand, cascade delete/complete |
@@ -26,7 +26,7 @@ Plugin: `~/.config/omarchy/plugins/jeridf.mailbox-tasks/` (v1.2.0, repo `francoj
 
 Four phases, each one reversible and shippable on its own. Phase 1 is a go/no-go gate.
 
-1. **Server** – Radicale on CT 111 behind TSDProxy, reachable at `https://radicale.gerbil-matrix.ts.net/`. WARN: TSDProxy gives each container its own tailnet node named after `tsdproxy.name`, so the URL is `radicale.…`, not `core-services.…`. Change the label if you want a different name.
+1. **Server** – Radicale on CT 111 behind TSDProxy, reachable at `https://radicale.example.ts.net/`. WARN: TSDProxy gives each container its own tailnet node named after `tsdproxy.name`, so the URL is `radicale.…`, not `core-services.…`. Change the label if you want a different name.
 2. **Gate** – check that `RELATED-TO` survives a round trip (Tasks.org → Radicale → plugin helper), then move the tasks.
 3. **Rename + server-neutral** – `jeridf.caldav-tasks` v2.0.0 (breaking: new id/path). No subtask code yet, so the rename diff stays reviewable.
 4. **Subtasks** – v2.1.0: parse → tree → render in both front ends, then add-subtask, collapse, cascade.
@@ -62,7 +62,7 @@ Four phases, each one reversible and shippable on its own. Phase 1 is a go/no-go
 ### Rename design (Phase 3)
 
 - `manifest.json` id/name, `moduleName`/`ipcTarget` in `BarWidget.qml` and `Panel.qml`, plus i18n strings ("Syncing with mailbox.org…" → "Syncing tasks…", and the same for errors). The doctor's wording and `fix` hints (`omarchy bar set jeridf.caldav-tasks …`, and "mailbox.org" → "the server").
-- Defaults: `collectionUrl` drops the Mailbox.org default (empty, so the doctor guides setup). The `pass` entries default to `SELFHOSTED/RADICALE_USER` / `SELFHOSTED/RADICALE_PASS`, matching the existing `SELFHOSTED/NAVIDROME_*` pattern.
+- Defaults: `collectionUrl` drops the Mailbox.org default (empty, so the doctor guides setup). The `pass` entries default to `caldav/user` / `caldav/password`, matching the existing `other-service/*` pattern.
 - Doctor collection discovery: the parent-path search already works for Radicale (`/<user>/<uuid>/` → `/<user>/`), so the hard-coded `/caldav/` fallback can go. Optional: `/.well-known/caldav` → `current-user-principal` → `calendar-home-set`.
 - Helper filename `mbx-tasks` → `caldav-tasks`. The User-Agent string changes too.
 - Repo: `gh repo rename omarchy-caldav-tasks` (GitHub keeps a redirect). Locally: `omarchy plugin remove jeridf.mailbox-tasks`, then `omarchy plugin add git@github.com:francojc/omarchy-caldav-tasks.git --section right`.
@@ -98,15 +98,15 @@ Effort is sized in agent work: **S** is one short session of a few edits plus a 
 
 - [ ] *(you)* Give `plans/radicale-ct111-prompt.md` to the Proxmox-host agent; create the `users` line with the bcrypt command it hands you.
 - [ ] *(you)* Attach the service to the Docker network your other TSDProxy-fronted services use, if they share one (the prompt tells the agent to detect this).
-- [ ] *(you)* Check `https://radicale.gerbil-matrix.ts.net/` from the laptop and the phone: the Radicale login page should load over valid TLS.
-- [ ] *(you)* `pass insert SELFHOSTED/RADICALE_USER` and `SELFHOSTED/RADICALE_PASS`.
+- [ ] *(you)* Check `https://radicale.example.ts.net/` from the laptop and the phone: the Radicale login page should load over valid TLS.
+- [ ] *(you)* `pass insert caldav/user` and `caldav/password`.
 - [ ] *(you)* Backups: make sure CT 111's `vzdump` schedule covers `radicale/data` (plain `.ics` files).
 
 ### Phase 1 – Gate: RELATED-TO round trip (you + agent: S)
 
 - [ ] Tasks.org: add a CalDAV account at the tailnet URL and create a list "Tasks".
 - [ ] Create a parent with 2 subtasks, sync, pull to refresh, and confirm they **stay nested**.
-- [ ] Laptop: `scripts/mbx-tasks --url <radicale list url> --user-entry SELFHOSTED/RADICALE_USER --pass-entry SELFHOSTED/RADICALE_PASS list`, then a raw GET of a child `.ics` to confirm `RELATED-TO;RELTYPE=PARENT:<uid>`.
+- [ ] Laptop: `scripts/mbx-tasks --url <radicale list url> --user-entry caldav/user --pass-entry caldav/password list`, then a raw GET of a child `.ics` to confirm `RELATED-TO;RELTYPE=PARENT:<uid>`.
 - [ ] Edit and toggle a child with the current helper, then confirm `RELATED-TO` is still there and Tasks.org still nests it.
 - [ ] **No-go:** if the link is lost, stop and revisit the backend choice.
 - [ ] Migrate: in Tasks.org, move the open tasks (and the done ones you want) from the Mailbox.org list to the Radicale list. Leave the Mailbox.org account untouched as an archive for a few weeks.

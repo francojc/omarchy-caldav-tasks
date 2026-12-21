@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url"
 
 const src = readFileSync(new URL("../Model.js", import.meta.url), "utf8").replace(".pragma library", "")
 const M = {}
-vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, parseResult, clampIndex, treeRows, descendants, openDescendantCount, descendantCount, parentRowIndex, toggleArgs, deleteArgs})", { M })
+vm.runInNewContext(src + "\nObject.assign(M, {parseDoctor, needsDoctor, safeUrl, safeEntry, doctorCommand, priorityLevel, priorityValue, sanitizeTasks, dueState, sortTasks, visibleTasks, counts, dueInput, dueInputValid, saveArgs, parseResult, clampIndex, treeRows, descendants, openDescendantCount, descendantCount, parentRowIndex, toggleArgs, deleteArgs, normalizeUrl, connectionProblem, configSetArgs, configTestArgs, listsArgs, parseConfig, parseLists, parseTest, passwordSource, miradorCommand, AUTH_MODES, doctorCommandPlain, scriptPath, parseMirror})", { M })
 
 const now = new Date(2026, 11, 6, 12, 0)
 const t = (o) => M.sanitizeTasks([{ href: "/caldav/MzU/a.ics", summary: "x", ...o }])[0]
@@ -145,8 +145,8 @@ assert.ok(M.needsDoctor("auth") && M.needsDoctor("setup") && M.needsDoctor("netw
 assert.ok(!M.needsDoctor("conflict") && !M.needsDoctor("input"))
 
 // terminal command: quoted, and refused for unsafe settings
-assert.equal(M.doctorCommand("/home/a b/x", "https://radicale.example.ts.net/u/tasks/", "SELFHOSTED/U", "SELFHOSTED/P"),
-  "python3 -I '/home/a b/x' --url 'https://radicale.example.ts.net/u/tasks/' --user-entry 'SELFHOSTED/U' --pass-entry 'SELFHOSTED/P' doctor")
+assert.equal(M.doctorCommand("/home/a b/x", "https://radicale.example.ts.net/u/tasks/", "caldav/user", "caldav/password"),
+  "python3 -I '/home/a b/x' --url 'https://radicale.example.ts.net/u/tasks/' --user-entry 'caldav/user' --pass-entry 'caldav/password' doctor")
 assert.equal(M.doctorCommand("/x", "https://e.com/'; rm -rf ~; '", "U", "P"), null)
 assert.equal(M.doctorCommand("/x", "https://e.com/a/", "U$(id)", "P"), null)
 assert.equal(M.doctorCommand("/x", "https://e.com/a/", "../../etc", "P"), null)
@@ -208,5 +208,125 @@ assert.ok(!M.saveArgs("", { summary: "s" }).includes("--parent"))
 assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics" }, true)], ["toggle", "--href", "/l/a.ics", "--children"])
 assert.deepEqual([...M.toggleArgs({ href: "/l/a.ics" }, false)], ["toggle", "--href", "/l/a.ics"])
 assert.deepEqual([...M.deleteArgs("/l/a.ics", true)], ["delete", "--href", "/l/a.ics", "--cascade"])
+
+// ---- settings -----------------------------------------------------------
+// https only, normalized to a trailing slash, nothing else gets through
+assert.equal(M.normalizeUrl("https://server.test/me/list"), "https://server.test/me/list/")
+assert.equal(M.normalizeUrl("  https://server.test/me/list/  "), "https://server.test/me/list/")
+assert.equal(M.normalizeUrl("https://server.test:8443/x/"), "https://server.test:8443/x/")
+assert.equal(M.normalizeUrl("http://server.test/"), "")
+assert.equal(M.normalizeUrl("https://user:pass@server.test/"), "")
+assert.equal(M.normalizeUrl("https://server.test/a b/"), "")
+assert.equal(M.normalizeUrl("javascript:alert(1)"), "")
+assert.equal(M.normalizeUrl("https://server.test/../etc/"), "")
+assert.equal(M.normalizeUrl(""), "")
+assert.equal(M.normalizeUrl(null), "")
+
+// what the form refuses before any round trip
+const okForm = { url: "https://server.test/me/list/", username: "me", auth: "auto" }
+assert.equal(M.connectionProblem(okForm), "")
+assert.equal(M.connectionProblem({ ...okForm, url: "" }), "settings.needUrl")
+assert.equal(M.connectionProblem({ ...okForm, url: "server.test/x" }), "settings.needHttps")
+assert.equal(M.connectionProblem({ ...okForm, url: "https:///x" }), "settings.badUrl")
+assert.equal(M.connectionProblem({ ...okForm, username: "  " }), "settings.needUser")
+assert.equal(M.connectionProblem({ ...okForm, auth: "nope" }), "settings.badAuth")
+assert.equal(M.connectionProblem({ ...okForm, auth: "pass" }), "settings.needPassEntries")
+assert.equal(M.connectionProblem({ ...okForm, auth: "pass", userEntry: "U", passEntry: "P" }), "")
+
+// argv for `config set`: the password is a flag, never a value
+const setArgs = [...M.configSetArgs({ ...okForm, password: true }, true)]
+assert.deepEqual(setArgs.slice(0, 4), ["config", "set", "--url", "https://server.test/me/list/"])
+assert.ok(setArgs.includes("--password-stdin"), "typed password travels on stdin")
+assert.ok(setArgs.includes("--test"), "save validates first")
+assert.ok(!setArgs.some((a) => a.startsWith("hunter2")), "no secret on argv")
+assert.ok(!M.configSetArgs({ ...okForm, password: false }, false).includes("--password-stdin"),
+  "no stdin flag when nothing was typed")
+const passArgs = [...M.configSetArgs({ ...okForm, auth: "pass", userEntry: "U", passEntry: "P" }, false)]
+assert.ok(passArgs.includes("--user-entry") && passArgs.includes("--pass-entry"))
+assert.ok(!passArgs.includes("--password-stdin"))
+
+// argv for the test and the list picker
+assert.deepEqual([...M.configTestArgs({ ...okForm, password: true })].slice(0, 3), ["config", "test", "--url"])
+assert.deepEqual([...M.listsArgs(okForm)].slice(0, 1), ["lists"])
+assert.ok(M.listsArgs({ ...okForm, password: true }).includes("--password-stdin"))
+
+// `config show`, bounded and typed
+const cfg = M.parseConfig(JSON.stringify({
+  ok: true, url: "https://server.test/me/list/", username: "me", auth: "keyring", path: "/home/me/.config/omarchy/caldav-tasks.json",
+  mode: "0o600", keyringAvailable: true, keyringFound: true,
+  config: { credentials: {}, pass: { user: "U", password: "P" } },
+}))
+assert.equal(cfg.ok, true)
+assert.equal(cfg.url, "https://server.test/me/list/")
+assert.equal(cfg.auth, "keyring")
+assert.equal(cfg.keyringFound, true)
+assert.equal(cfg.hasFilePassword, false)
+assert.equal(cfg.userEntry, "U")
+assert.equal(cfg.mode, "0o600")
+assert.equal(M.parseConfig("not json").ok, false)
+assert.equal(M.parseConfig(JSON.stringify({ ok: true, auth: "bogus" })).auth, "auto")
+assert.equal(M.passwordSource(cfg), "keyring")
+assert.equal(M.passwordSource(M.parseConfig(JSON.stringify({ ok: true, config: { credentials: { password: "x" } } }))), "file")
+assert.equal(M.passwordSource(M.parseConfig(JSON.stringify({ ok: false }))), "")
+
+// `lists`: only https entries, over-long names bounded
+const lists = M.parseLists(JSON.stringify({
+  ok: true,
+  lists: [
+    { name: "Tasks", url: "https://server.test/me/tasks/" },
+    { name: "Bad", url: "javascript:alert(1)" },
+    { name: "", url: "https://server.test/me/other/" },
+    { name: "x".repeat(200), url: "https://server.test/me/long/" },
+  ],
+}))
+assert.equal(lists.ok, true)
+assert.deepEqual([...lists.lists.map((l) => l.url)], ["https://server.test/me/tasks/", "https://server.test/me/other/", "https://server.test/me/long/"])
+assert.equal(lists.lists[1].name, "https://server.test/me/other/", "no name falls back to the url")
+assert.equal(lists.lists[2].name.length, 80)
+assert.equal(M.parseLists("{}").lists.length, 0)
+
+// `config test`
+const good = M.parseTest(JSON.stringify({ ok: true, login: true, collection: { name: "Tasks" } }))
+assert.equal(good.ok, true)
+assert.equal(good.collection, "Tasks")
+const bad = M.parseTest(JSON.stringify({ ok: false, kind: "auth", error: "nope", fix: "check it", login: false, suggestedUrl: "https://server.test/me/tasks/" }))
+assert.equal(bad.ok, false)
+assert.equal(bad.kind, "auth")
+assert.equal(bad.fix, "check it")
+assert.equal(bad.suggestedUrl, "https://server.test/me/tasks/")
+assert.equal(M.parseTest(JSON.stringify({ ok: false, suggestedUrl: "javascript:alert(1)" })).suggestedUrl, "")
+
+// the mirador command is an absolute path beside the helper
+assert.equal(M.miradorCommand("/home/me/.config/omarchy/plugins/jeridf.caldav-tasks/scripts/caldav-tasks"),
+  "/home/me/.config/omarchy/plugins/jeridf.caldav-tasks/scripts/mirador-panel")
+assert.equal(M.miradorCommand(""), "")
+
+// the terminal check with no flags (the settings file holds the connection)
+assert.equal(M.doctorCommandPlain("/home/me/.config/omarchy/plugins/jeridf.caldav-tasks/scripts/caldav-tasks"),
+  "python3 -I '/home/me/.config/omarchy/plugins/jeridf.caldav-tasks/scripts/caldav-tasks' doctor")
+assert.equal(M.doctorCommandPlain(""), null)
+
+// a sibling script's absolute path, never a made-up name
+assert.equal(M.scriptPath("/p/jeridf.caldav-tasks/scripts/caldav-tasks", "calinator-mirror"),
+  "/p/jeridf.caldav-tasks/scripts/calinator-mirror")
+assert.equal(M.scriptPath("", "calinator-mirror"), "")
+assert.equal(M.scriptPath("/p/x/scripts/caldav-tasks", "../evil"), "")
+
+// the calinator mirror's reply
+const mirror = M.parseMirror(JSON.stringify({ ok: true, written: 4, removed: 1, skipped: 2,
+  calendar: "/home/me/.local/share/omarchy/caldav-tasks/calinator/tasks",
+  addAccountCommand: "calinator accounts add vdir /home/me/.local/share/omarchy/caldav-tasks/calinator" }))
+assert.equal(mirror.ok, true)
+assert.equal(mirror.written, 4)
+assert.equal(mirror.removed, 1)
+assert.equal(mirror.folder.endsWith("/calinator/tasks"), true)
+assert.ok(mirror.addAccountCommand.startsWith("calinator accounts add vdir "))
+assert.equal(M.parseMirror(JSON.stringify({ ok: true, addAccountCommand: "rm -rf /" })).addAccountCommand, "")
+assert.equal(M.parseMirror("nope").ok, false)
+assert.equal(M.parseMirror(JSON.stringify({ ok: true, written: 99999 })).written, 5000)
+
+// `config show` says whether a settings file exists
+assert.equal(M.parseConfig(JSON.stringify({ ok: true, exists: true, url: "https://s.test/x/" })).exists, true)
+assert.equal(M.parseConfig(JSON.stringify({ ok: true, url: "https://s.test/x/" })).exists, false)
 
 console.log("model tests: ok")

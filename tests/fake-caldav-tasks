@@ -22,6 +22,9 @@ if os.environ.get("FAKE_TASKS_FAIL"):
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--url")
+ap.add_argument("--config")
+ap.add_argument("--username")
+ap.add_argument("--auth")
 ap.add_argument("--user-entry")
 ap.add_argument("--pass-entry")
 sub = ap.add_subparsers(dest="cmd")
@@ -39,7 +42,17 @@ for name in ("toggle", "delete"):
     p = sub.add_parser(name)
     p.add_argument("--href")
     p.add_argument("--children" if name == "toggle" else "--cascade", action="store_true")
+export = sub.add_parser("export")
+export.add_argument("--to")
+export.add_argument("--include-completed", action="store_true")
 a = ap.parse_args()
+
+if a.cmd == "export":
+    target = os.path.abspath(os.path.expanduser(a.to or ""))
+    print(json.dumps({"ok": True, "dir": target, "calendar": os.path.join(target, "tasks"),
+                      "displayname": "Tasks (read-only)", "written": 2, "removed": 1, "skipped": 0,
+                      "addAccountCommand": "calinator accounts add vdir " + target}))
+    sys.exit(0)
 
 tasks = json.load(open(state)) if os.path.exists(state) else []
 

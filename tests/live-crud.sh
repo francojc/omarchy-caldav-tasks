@@ -3,8 +3,15 @@
 # task, edits, toggles, clears fields, checks input rejection, deletes it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-url=${TASKS_URL:-https://radicale.gerbil-matrix.ts.net/jerid/2658216984933289502/}
-helper() { scripts/caldav-tasks --url "$url" "$@"; }
+# Your own list: TASKS_URL=https://server.example/user/tasks/ bash tests/live-crud.sh
+url=${TASKS_URL:-}
+if [[ -z $url ]]; then
+  echo "Set TASKS_URL (and TASKS_USER / TASKS_PASS if you read the login from pass); skipping."
+  exit 0
+fi
+userentry=${TASKS_USER:-caldav/user}
+pentry=${TASKS_PASS:-caldav/password}
+helper() { scripts/caldav-tasks --url "$url" --user-entry "$userentry" --pass-entry "$pentry" "$@"; }
 
 show() {
   jq -c '[.ok, .error, (.tasks[]? | select(.summary | startswith("ZZ")) | {summary, description, done, dueDate, dueTime, priority})]'

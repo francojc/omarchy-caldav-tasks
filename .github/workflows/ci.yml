@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Offline tests
+        run: |
+          node tests/model.test.mjs
+          python3 -I tests/ics_test.py
+          python3 -I tests/config_test.py
+          python3 -I tests/mirador_panel_test.py
+          python3 -I tests/calinator_mirror_test.py
+
+      - name: Helper compiles on the declared minimum
+        run: |
+          python3 -m py_compile scripts/caldav-tasks scripts/mirador-panel scripts/calinator-mirror
+          bash -n scripts/release tests/doctor.sh tests/live-crud.sh tests/fake-caldav-tasks
+
+      - name: Manifest is valid
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          with open("manifest.json", encoding="utf-8") as f:
+              m = json.load(f)
+
+          problems = []
+          if m.get("schemaVersion") != 1:
+              problems.append("schemaVersion must be 1")
+          for key in ("id", "name", "version", "kinds", "entryPoints"):
+              if key not in m:
+                  problems.append("missing %s" % key)
+          if not isinstance(m.get("kinds"), list) or not m["kinds"]:
+              problems.append("kinds must be a non-empty list")
+          if str(m.get("id", "")).startswith("omarchy."):
+              problems.append("ids in the omarchy.* namespace are reserved")
+
+          for kind, path in (m.get("entryPoints") or {}).items():
+              if not isinstance(path, str) or path.startswith("/") or ".." in path:
+                  problems.append("unsafe entry point for %s" % kind)
+                  continue
+              if not os.path.isfile(path):
+                  problems.append("entry point missing: %s" % path)
+
+          for field in (m.get("barWidget") or {}).get("schema") or []:
+              if field.get("type") not in ("string", "number", "boolean", "enum", "multiselect"):
+                  problems.append("unknown schema type: %r" % field.get("type"))
+              if field.get("type") == "enum" and not field.get("options"):
+                  problems.append("enum without options: %s" % field.get("key"))
+
+          for path in ("i18n/en.json", "i18n/es.json"):
+              with open(path, encoding="utf-8") as f:
+                  json.load(f)
+
+          if problems:
+              print("\n".join(problems))
+              sys.exit(1)
+          print("manifest ok")
+          PY
+
+      - name: Translations line up
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          en = json.load(open("i18n/en.json", encoding="utf-8"))
+          es = json.load(open("i18n/es.json", encoding="utf-8"))
+          missing = sorted(set(en) - set(es))
+          extra = sorted(set(es) - set(en))
+          for key in missing:
+              print("missing in es.json:", key)
+          for key in extra:
+              print("not in en.json:", key)
+          sys.exit(1 if missing or extra else 0)
+          PY

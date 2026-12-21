@@ -10,9 +10,12 @@ holds no credentials and no network code.
   command = ["python3", "-I", "/path/to/scripts/mirador-panel"]
 
   [plugins.config]          # all optional
-  url = "https://radicale.example.ts.net/user/list/"   # required
-  user_entry = "SELFHOSTED/RADICALE_USER"
-  pass_entry = "SELFHOSTED/RADICALE_PASS"
+  # Leave url (and the entries) out and the tile uses the settings saved in
+  # the plugin's own settings view: ~/.config/omarchy/caldav-tasks.json.
+  # url = "https://server.example/user/list/"   # overrides the saved address
+  # config = "~/.config/omarchy/caldav-tasks.json"   # or another settings file
+  # user_entry = "caldav/user"                  # legacy pass entries
+  # pass_entry = "caldav/password"
   refresh_minutes = 15      # 0 = only on start and `r`
   show_completed = false
   watch = true              # tasks turning overdue / arriving from elsewhere
@@ -52,10 +55,11 @@ PRIORITIES = ["none", "low", "medium", "high"]
 PRIORITY_VALUE = {"none": 0, "low": 9, "medium": 5, "high": 1}
 SAFE_URL = re.compile(r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._~%/-]*$")
 SAFE_ENTRY = re.compile(r"^[A-Za-z0-9._@+/-]{1,200}$")
+SAFE_PATH = re.compile(r"^(~|/)[A-Za-z0-9._~%+/-]{1,400}$")
 HREF = re.compile(r"^/[A-Za-z0-9._@%+/-]+\.ics$")
 
 ERROR_TEXT = {
-    "auth": "Can't read the login from pass (GPG locked?). D unlocks in a terminal.",
+    "auth": "Can't read the saved login. D unlocks it in a terminal.",
     "network": "Can't reach the task server. r retries.",
     "setup": "Task list not found. D runs the setup check.",
     "server": "The task server returned an error. r retries.",
@@ -443,13 +447,19 @@ class Panel:
         cfg = cfg if isinstance(cfg, dict) else {}
         c = {
             "url": "",
-            "user_entry": "SELFHOSTED/RADICALE_USER",
-            "pass_entry": "SELFHOSTED/RADICALE_PASS",
+            "config": "",
+            "user_entry": "",
+            "pass_entry": "",
             "refresh_minutes": 15,
             "show_completed": False,
             "watch": True,
         }
         problems = []
+        if isinstance(cfg.get("config"), str) and cfg["config"].strip():
+            if SAFE_PATH.match(cfg["config"].strip()):
+                c["config"] = os.path.expanduser(cfg["config"].strip())
+            else:
+                problems.append("config")
         if isinstance(cfg.get("url"), str):
             if SAFE_URL.match(cfg["url"]):
                 c["url"] = cfg["url"]
@@ -490,9 +500,19 @@ class Panel:
     # ---- helper calls (worker thread) ----------------------------------------
 
     def helper_argv(self, args):
+        """Helper argv. Nothing configured here means the helper's own settings
+        file, so the tile and the bar widget share one connection."""
         c = self.config
-        return [sys.executable, "-I", HELPER, "--url", c["url"],
-                "--user-entry", c["user_entry"], "--pass-entry", c["pass_entry"]] + args
+        argv = [sys.executable, "-I", HELPER]
+        if c.get("config"):
+            argv += ["--config", c["config"]]
+        if c["url"]:
+            argv += ["--url", c["url"]]
+        if c["user_entry"]:
+            argv += ["--user-entry", c["user_entry"]]
+        if c["pass_entry"]:
+            argv += ["--pass-entry", c["pass_entry"]]
+        return argv + args
 
     def run_helper(self, args):
         env = dict(os.environ)
@@ -667,9 +687,16 @@ class Panel:
         if not term:
             self.notice = "Run in a terminal: %s doctor" % shlex.quote(HELPER)
             return
-        cmd = " ".join(shlex.quote(a) for a in [
-            "python3", "-I", HELPER, "--url", c["url"], "--user-entry", c["user_entry"],
-            "--pass-entry", c["pass_entry"], "doctor"])
+        argv = ["python3", "-I", HELPER]
+        if c.get("config"):
+            argv += ["--config", c["config"]]
+        if c["url"]:
+            argv += ["--url", c["url"]]
+        if c["user_entry"]:
+            argv += ["--user-entry", c["user_entry"]]
+        if c["pass_entry"]:
+            argv += ["--pass-entry", c["pass_entry"]]
+        cmd = " ".join(shlex.quote(a) for a in argv + ["doctor"])
         try:
             subprocess.Popen([term, cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)

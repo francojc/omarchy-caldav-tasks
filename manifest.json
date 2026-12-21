@@ -51,19 +51,29 @@
         "key": "collectionUrl",
         "type": "string",
         "label": "CalDAV task collection URL",
-        "defaultValue": ""
+        "defaultValue": "",
+        "description": "Task list address. Normally set in the plugin's settings (,) instead; this stays for scripts and 2.x installs."
       },
       {
         "key": "userPassEntry",
         "type": "string",
-        "label": "pass entry for the username",
-        "defaultValue": "SELFHOSTED/RADICALE_USER"
+        "label": "pass entry for the username (2.x installs)",
+        "defaultValue": "",
+        "description": "Only used when no connection is saved in the plugin's settings. Leave empty on a new install."
       },
       {
         "key": "passwordPassEntry",
         "type": "string",
-        "label": "pass entry for the CalDAV password",
-        "defaultValue": "SELFHOSTED/RADICALE_PASS"
+        "label": "pass entry for the CalDAV password (2.x installs)",
+        "defaultValue": "",
+        "description": "Only used when no connection is saved in the plugin's settings. Leave empty on a new install."
+      },
+      {
+        "key": "calinatorMirror",
+        "type": "boolean",
+        "label": "Show tasks in calinator",
+        "defaultValue": false,
+        "description": "After each sync, write the open tasks into a folder calinator reads as a read-only calendar. Set the folder up once from the plugin's settings."
       }
     ]
   }

@@ -341,6 +341,14 @@ function shellQuote(s) {
 // The command the floating terminal runs: the doctor, interactive, so a
 // terminal pinentry can ask for the GPG passphrase. Null if a setting has a
 // shape we won't put on a command line.
+// The same check with no flags: the settings file already holds the
+// connection. Null if the helper path has an unexpected shape.
+function doctorCommandPlain(helperPath) {
+  var p = String(helperPath || "")
+  if (!/^[\/A-Za-z0-9._~%+-]+$/.test(p)) return null
+  return ["python3", "-I", shellQuote(p), "doctor"].join(" ")
+}
+
 function doctorCommand(helperPath, url, userEntry, passEntry) {
   if (!safeUrl(url) || !safeEntry(userEntry) || !safeEntry(passEntry)) return null
   return ["python3", "-I", shellQuote(helperPath),
@@ -352,4 +360,193 @@ function doctorCommand(helperPath, url, userEntry, passEntry) {
 function clampIndex(i, length) {
   if (length <= 0) return -1
   return Math.max(0, Math.min(length - 1, i))
+}
+
+// ---- settings (connection file, keyring) ---------------------------------
+
+var AUTH_MODES = ["auto", "keyring", "file", "pass"]
+
+// The server address the helper will accept: https, a host, an optional port
+// and a path; nothing else. Normalized to a trailing slash, or "" when the
+// text is not usable.
+function normalizeUrl(text) {
+  var u = String(text === undefined || text === null ? "" : text).trim()
+  if (u === "") return ""
+  if (!/^https:\/\/[A-Za-z0-9.-]+(:\d+)?(\/[A-Za-z0-9._~%\/-]*)?$/.test(u)) return ""
+  if (u.indexOf("..") >= 0) return ""
+  return u.charAt(u.length - 1) === "/" ? u : u + "/"
+}
+
+// What is missing from the connection form, as an i18n key, or "" when it
+// can be sent. Purely local: no round trip to say "that is not a URL".
+function connectionProblem(form) {
+  form = form || {}
+  var raw = String(form.url === undefined || form.url === null ? "" : form.url).trim()
+  if (raw === "") return "settings.needUrl"
+  if (!/^https:\/\//i.test(raw)) return "settings.needHttps"
+  if (normalizeUrl(raw) === "") return "settings.badUrl"
+  if (String(form.username === undefined || form.username === null ? "" : form.username).trim() === "") return "settings.needUser"
+  var auth = String(form.auth || "auto")
+  if (AUTH_MODES.indexOf(auth) < 0) return "settings.badAuth"
+  if (auth === "pass") {
+    if (String(form.userEntry || "").trim() === "" || String(form.passEntry || "").trim() === "") return "settings.needPassEntries"
+  }
+  return ""
+}
+
+// Arguments after the helper path for `config set`. The password itself never
+// appears here: `--password-stdin` is only a flag, and the secret travels on
+// stdin (form.password is a boolean: was one typed?).
+function configSetArgs(form, withTest) {
+  form = form || {}
+  var args = ["config", "set",
+              "--url", normalizeUrl(form.url) || String(form.url || "").trim(),
+              "--username", String(form.username === undefined || form.username === null ? "" : form.username).trim()]
+  var auth = String(form.auth || "auto")
+  if (AUTH_MODES.indexOf(auth) >= 0) args.push("--auth", auth)
+  if (auth === "pass") {
+    args.push("--user-entry", String(form.userEntry || "").trim(),
+              "--pass-entry", String(form.passEntry || "").trim())
+  } else if (form.password === true) {
+    args.push("--password-stdin")
+  }
+  if (withTest) args.push("--test")
+  return args
+}
+
+// `config test` arguments; the password is optional (stdin when typed).
+function configTestArgs(form) {
+  form = form || {}
+  var args = ["config", "test",
+              "--url", normalizeUrl(form.url) || String(form.url || "").trim(),
+              "--username", String(form.username === undefined || form.username === null ? "" : form.username).trim()]
+  var auth = String(form.auth || "auto")
+  if (AUTH_MODES.indexOf(auth) >= 0) args.push("--auth", auth)
+  if (form.password === true) args.push("--password-stdin")
+  return args
+}
+
+// `lists` arguments, with the same optional password.
+function listsArgs(form) {
+  form = form || {}
+  var args = ["lists",
+              "--url", normalizeUrl(form.url) || String(form.url || "").trim(),
+              "--username", String(form.username === undefined || form.username === null ? "" : form.username).trim()]
+  if (form.password === true) args.push("--password-stdin")
+  return args
+}
+
+// Output of `config show`, typed and bounded for the settings view.
+function parseConfig(text) {
+  var out = { ok: false, error: "", url: "", username: "", auth: "auto", path: "", mode: "",
+              exists: false, keyringAvailable: false, keyringFound: false, hasFilePassword: false }
+  var data
+  try { data = JSON.parse(String(text || "").trim() || "null") } catch (e) { data = null }
+  if (!data || typeof data !== "object") { out.error = "The helper returned nothing readable"; return out }
+  out.ok = data.ok === true
+  out.error = str(data.error, 300)
+  out.url = str(data.url, 400)
+  out.username = str(data.username, 200)
+  var auth = str(data.auth, 20)
+  out.auth = AUTH_MODES.indexOf(auth) >= 0 ? auth : "auto"
+  out.path = str(data.path, 400)
+  out.mode = str(data.mode, 10)
+  out.exists = data.exists === true
+  out.keyringAvailable = data.keyringAvailable === true
+  out.keyringFound = data.keyringFound === true
+  var cfg = data.config && typeof data.config === "object" ? data.config : {}
+  var creds = cfg.credentials && typeof cfg.credentials === "object" ? cfg.credentials : {}
+  out.hasFilePassword = creds.password !== undefined && creds.password !== ""
+  var entries = cfg["pass"] && typeof cfg["pass"] === "object" ? cfg["pass"] : {}
+  out.userEntry = str(entries.user, 200)
+  out.passEntry = str(entries.password, 200)
+  return out
+}
+
+// Output of `lists`.
+function parseLists(text) {
+  var out = { ok: false, error: "", lists: [] }
+  var data
+  try { data = JSON.parse(String(text || "").trim() || "null") } catch (e) { data = null }
+  if (!data || typeof data !== "object") { out.error = "The helper returned nothing readable"; return out }
+  out.ok = data.ok === true
+  out.error = str(data.error, 300)
+  if (Array.isArray(data.lists)) {
+    for (var i = 0; i < data.lists.length && i < 50; i++) {
+      var item = data.lists[i]
+      if (!item || typeof item !== "object") continue
+      var url = str(item.url, 400)
+      if (!safeUrl(url)) continue
+      out.lists.push({ name: str(item.name, 80) || url, url: url })
+    }
+  }
+  return out
+}
+
+// Output of `config test` (and the tail of `config set --test`).
+function parseTest(text) {
+  var out = { ok: false, kind: "", error: "", fix: "", login: false, collection: "",
+              suggestedUrl: "", suggestions: [] }
+  var data
+  try { data = JSON.parse(String(text || "").trim() || "null") } catch (e) { data = null }
+  if (!data || typeof data !== "object") { out.error = "The helper returned nothing readable"; return out }
+  out.ok = data.ok === true
+  out.kind = str(data.kind, 20)
+  out.error = str(data.error, 300)
+  out.fix = str(data.fix, 400)
+  out.login = data.login === true
+  if (data.collection && typeof data.collection === "object") out.collection = str(data.collection.name, 80)
+  var suggested = str(data.suggestedUrl, 400)
+  out.suggestedUrl = safeUrl(suggested) ? suggested : ""
+  if (Array.isArray(data.suggestions)) {
+    for (var i = 0; i < data.suggestions.length && i < 20; i++) {
+      var s = data.suggestions[i]
+      if (!s || typeof s !== "object") continue
+      var url = str(s.url, 400)
+      if (!safeUrl(url)) continue
+      out.suggestions.push({ name: str(s.name, 80) || url, url: url })
+    }
+  }
+  return out
+}
+
+// Where the password currently lives, for the settings summary line.
+function passwordSource(cfg) {
+  if (cfg.keyringFound) return "keyring"
+  if (cfg.hasFilePassword) return "file"
+  if (cfg.userEntry && cfg.passEntry) return "pass"
+  return ""
+}
+
+// A sibling script's absolute path, from the helper's own path.
+function scriptPath(helperPath, name) {
+  var path = String(helperPath || "")
+  var marker = "/scripts/"
+  if (path.indexOf(marker) < 0) return ""
+  var safe = String(name || "")
+  if (!/^[A-Za-z0-9._-]+$/.test(safe)) return ""
+  return path.slice(0, path.indexOf(marker)) + "/scripts/" + safe
+}
+
+// The mirador plugin command for this install (absolute path, no ~).
+function miradorCommand(helperPath) {
+  return scriptPath(helperPath, "mirador-panel")
+}
+
+// Output of scripts/calinator-mirror.
+function parseMirror(text) {
+  var out = { ok: false, error: "", written: 0, removed: 0, skipped: 0,
+              folder: "", addAccountCommand: "" }
+  var data
+  try { data = JSON.parse(String(text || "").trim() || "null") } catch (e) { data = null }
+  if (!data || typeof data !== "object") { out.error = "The mirror returned nothing readable"; return out }
+  out.ok = data.ok === true
+  out.error = str(data.error, 300)
+  out.written = Math.max(0, Math.min(5000, Math.round(Number(data.written) || 0)))
+  out.removed = Math.max(0, Math.min(5000, Math.round(Number(data.removed) || 0)))
+  out.skipped = Math.max(0, Math.min(5000, Math.round(Number(data.skipped) || 0)))
+  out.folder = str(data.calendar || data.dir, 400)
+  var cmd = str(data.addAccountCommand, 400)
+  if (/^calinator accounts add vdir [\/A-Za-z0-9._~%+-]+$/.test(cmd)) out.addAccountCommand = cmd
+  return out
 }

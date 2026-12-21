@@ -18,6 +18,11 @@ import unittest
 os.environ["TZ"] = "Europe/Berlin"
 time.tzset()
 
+# Never read the user's real settings file: point the helper at a path that
+# does not exist, so resolution falls back to the flags a test passes.
+import tempfile
+os.environ["CALDAV_TASKS_CONFIG"] = os.path.join(tempfile.mkdtemp(prefix="caldav-tasks-test-"), "caldav-tasks.json")
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 _loader = importlib.machinery.SourceFileLoader("caldav_tasks", str(ROOT / "scripts" / "caldav-tasks"))
 _spec = importlib.util.spec_from_loader("caldav_tasks", _loader)
@@ -648,9 +653,10 @@ class Subtasks(unittest.TestCase):
             m.create_task = lambda dav, a: seen.setdefault("create", a.parent)
             import contextlib, io
             with contextlib.redirect_stdout(io.StringIO()):
-                m.main(["--url", "https://h/l/", "toggle", "--href", "/l/p.ics", "--children"])
-                m.main(["--url", "https://h/l/", "delete", "--href", "/l/p.ics", "--cascade"])
-                m.main(["--url", "https://h/l/", "create", "--summary", "s", "--parent", "p"])
+                conn = ["--url", "https://h/l/", "--user-entry", "u", "--pass-entry", "p"]
+                m.main(conn + ["toggle", "--href", "/l/p.ics", "--children"])
+                m.main(conn + ["delete", "--href", "/l/p.ics", "--cascade"])
+                m.main(conn + ["create", "--summary", "s", "--parent", "p"])
         finally:
             m.Dav, m.pass_show, m.toggle_task, m.delete_task, m.create_task = orig
         self.assertEqual(seen, {"toggle": True, "delete": True, "create": "p"})

@@ -47,8 +47,8 @@
 
 ### External Dependencies
 
-- **APIs and Services:** Radicale CalDAV on CT 111 behind TSDProxy (`https://radicale.gerbil-matrix.ts.net/<user>/<list>/`), tailnet only
-- **Data Sources:** `pass` entries `SELFHOSTED/RADICALE_USER`, `SELFHOSTED/RADICALE_PASS`
+- **APIs and Services:** Radicale CalDAV on CT 111 behind TSDProxy (`https://radicale.example.ts.net/<user>/<list>/`), tailnet only
+- **Data Sources:** `pass` entries `caldav/user`, `caldav/password`
 - **Build Tools:** None (interpreted). `jq`, `git`, `gh` used by `scripts/release`; `node` for offline tests.
 
 ### Technical Constraints

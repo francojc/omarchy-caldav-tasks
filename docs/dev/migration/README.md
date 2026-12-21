@@ -10,8 +10,8 @@ Tasks.org writes a subtask as `RELATED-TO:<parent UID>` on the child VTODO. Mail
 
 | Step | Result |
 | --- | --- |
-| Radicale on Proxmox CT 111, Docker Compose, TLS via TSDProxy | `https://radicale.gerbil-matrix.ts.net/` (tailnet only); deployed from `radicale-ct111-prompt.md` |
-| Credentials | `pass` entries `SELFHOSTED/RADICALE_USER`, `SELFHOSTED/RADICALE_PASS` |
+| Radicale on Proxmox CT 111, Docker Compose, TLS via TSDProxy | `https://radicale.example.ts.net/` (tailnet only); deployed from `radicale-ct111-prompt.md` |
+| Credentials | `pass` entries `caldav/user`, `caldav/password` |
 | Tasks.org | CalDAV account, server type **Other** (not Mailbox.org/Open-Xchange: those disable recurrence and reminder sync) |
 | Gate | Parent + 2 subtasks from the phone kept `RELATED-TO` on the server, through plugin edits and toggles, and stayed nested on the phone |
 | Copy | `mbx-to-radicale.py --apply`: 11 open tasks, fresh UIDs, `X-MIGRATED-FROM:<old uid>`; Mailbox.org untouched |

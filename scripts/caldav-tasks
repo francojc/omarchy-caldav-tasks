@@ -1,22 +1,45 @@
 #!/usr/bin/env python3
 """CalDAV VTODO helper for the jeridf.caldav-tasks Omarchy plugin.
 
-Stdlib only. Credentials come from `pass` entries (never argv, never disk).
+Stdlib only. The connection (server address, username and where the password
+lives) is read from a settings file, so nothing secret is ever on argv:
+
+  ~/.config/omarchy/caldav-tasks.json   (mode 600, version 1)
+  { "version": 1, "url": "https://…", "username": "…",
+    "auth": "auto|keyring|file|pass",
+    "credentials": { "password": "…" },          # auth resolves to file
+    "pass": { "user": "E", "password": "E" } }   # auth resolves to pass
+
+A password typed in the panel's settings arrives on stdin (--password-stdin),
+is tested before anything is written, and is kept in the keyring (secret-tool)
+when one is available; otherwise in the settings file itself, mode 600. The
+old --url / --user-entry / --pass-entry flags still work as overrides.
+
 Every command prints one JSON object on stdout:
 
   {"ok": true, "tasks": [...]}            list / after any mutation
   {"ok": false, "error": "...", "kind": "auth|network|setup|conflict|input|server"}
   {"ok": bool, "checks": [...], "suggestedUrl": "..."}   doctor --json
+  {"ok": true, "lists": [...]}           lists
+  {"ok": true, "config": {...}}          config show / set
+  {"ok": bool, ...}                       config test
+  {"ok": true, "written": N, ...}        export
 
 Without --json, doctor prints a human checklist and lets a terminal pinentry
 ask for the GPG passphrase. Exit status is 0 only when every check passes.
 
 Usage:
-  caldav-tasks [--url URL] [--user-entry E] [--pass-entry E] list
+  caldav-tasks [--config FILE] [--url URL] [--username U] [--auth SRC] list
   caldav-tasks ... create  --summary S [--description D] [--due DUE] [--priority N] [--parent UID]
   caldav-tasks ... update  --href H [--summary S] [--description D] [--due DUE] [--priority N]
   caldav-tasks ... toggle  --href H [--children]
   caldav-tasks ... delete  --href H [--cascade]
+  caldav-tasks ... lists                 find the server's task lists
+  caldav-tasks ... export  --to DIR [--include-completed]
+                                         write tasks as .ics for a calendar app
+  caldav-tasks ... config show
+  caldav-tasks ... config set --url U --username N [--password-stdin] [--auth SRC] [--test]
+  caldav-tasks ... config test [--url U] [--username N] [--password-stdin]
   caldav-tasks ... doctor  [--json]      check the environment, print fixes
 
 DUE accepts YYYY-MM-DD, "YYYY-MM-DD HH:MM" (local time), today, tomorrow,
@@ -26,6 +49,7 @@ DUE accepts YYYY-MM-DD, "YYYY-MM-DD HH:MM" (local time), today, tomorrow,
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -43,10 +67,11 @@ try:
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-DEFAULT_URL = ""  # no default server: set collectionUrl (doctor explains)
-DEFAULT_USER_ENTRY = "SELFHOSTED/RADICALE_USER"
-DEFAULT_PASS_ENTRY = "SELFHOSTED/RADICALE_PASS"
 PLUGIN_ID = "jeridf.caldav-tasks"
+CONFIG_VERSION = 1
+KEYRING_SERVICE = "omarchy-caldav-tasks"
+AUTH_MODES = ("auto", "keyring", "file", "pass")
+PRODID = "-//omarchy-caldav-tasks//calinator mirror//EN"
 
 TIMEOUT = 20
 MAX_BODY = 8 * 1024 * 1024
@@ -54,6 +79,12 @@ MAX_TASKS = 1000
 MAX_SUMMARY = 500
 MAX_DESCRIPTION = 8000
 NS = {"d": "DAV:", "c": "urn:ietf:params:xml:ns:caldav"}
+
+SETTINGS_HINT = "Open the task panel, click the settings gear, and fill in the server address, username and password."
+
+# Set by doctor() when it runs in a terminal, so pinentry can ask for the GPG
+# passphrase instead of failing on a closed stdin.
+INTERACTIVE = False
 
 
 class Fail(Exception):
@@ -65,11 +96,21 @@ class Fail(Exception):
 # ---- credentials -----------------------------------------------------------
 
 def pass_show(entry):
+    env = dict(os.environ)
+    timeout = 15
+    kwargs = {"capture_output": True, "text": True}
+    if INTERACTIVE:
+        # In a terminal, let pinentry ask for the GPG passphrase on this tty.
+        kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+        timeout = 120
+        try:
+            env["GPG_TTY"] = os.ttyname(0)
+        except OSError:
+            pass
+    else:
+        kwargs["stdin"] = subprocess.DEVNULL
     try:
-        out = subprocess.run(
-            ["pass", "show", entry],
-            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
-        )
+        out = subprocess.run(["pass", "show", entry], env=env, timeout=timeout, **kwargs)
     except FileNotFoundError:
         raise Fail("auth", "`pass` is not installed or not on PATH")
     except subprocess.TimeoutExpired:
@@ -80,6 +121,220 @@ def pass_show(entry):
     if not line:
         raise Fail("auth", "pass entry %s is empty" % entry)
     return line
+
+
+# ---- settings file ---------------------------------------------------------
+
+def config_path(explicit=None):
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    override = os.environ.get("CALDAV_TASKS_CONFIG")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "omarchy", "caldav-tasks.json")
+
+
+def read_config(explicit=None):
+    """The settings file as a dict. Missing or empty is {}."""
+    path = config_path(explicit)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except OSError as e:
+        raise Fail("input", "Could not read %s: %s" % (path, e.strerror or e))
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise Fail("input", "%s is not valid JSON" % path)
+    if not isinstance(data, dict):
+        raise Fail("input", "%s must hold a JSON object" % path)
+    version = data.get("version")
+    if isinstance(version, int) and version > CONFIG_VERSION:
+        raise Fail("input", "%s was written by a newer version of this plugin" % path)
+    return data
+
+
+def write_config(data, explicit=None):
+    """Write the settings file atomically, mode 600. Returns its path."""
+    path = config_path(explicit)
+    directory = os.path.dirname(path) or "."
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+    except OSError as e:
+        raise Fail("input", "Could not create %s: %s" % (directory, e.strerror or e))
+    payload = dict(data)
+    payload["version"] = CONFIG_VERSION
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as e:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise Fail("input", "Could not write %s: %s" % (path, e.strerror or e))
+    return path
+
+
+def redacted_config(cfg):
+    """The settings file with the password replaced, for display."""
+    out = json.loads(json.dumps(cfg)) if cfg else {}
+    creds = out.get("credentials")
+    if isinstance(creds, dict) and creds.get("password"):
+        creds["password"] = "********"
+    return out
+
+
+# ---- keyring (secret-tool) -------------------------------------------------
+
+def have_secret_tool():
+    return shutil.which("secret-tool") is not None
+
+
+def keyring_attrs(url, username):
+    """Lookup attributes: one password per server origin and username."""
+    parts = urllib.parse.urlsplit(url or "")
+    origin = "%s://%s" % (parts.scheme, parts.netloc)
+    return ["service", KEYRING_SERVICE, "url", origin, "username", username]
+
+
+def keyring_lookup(url, username):
+    if not have_secret_tool() or not username or not url:
+        return None
+    try:
+        out = subprocess.run(
+            ["secret-tool", "lookup"] + keyring_attrs(url, username),
+            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    password = out.stdout.rstrip("\n")
+    return password or None
+
+
+def keyring_store(url, username, password):
+    if not have_secret_tool() or not username or not url or not password:
+        return False
+    try:
+        out = subprocess.run(
+            ["secret-tool", "store", "--label", "%s (%s)" % ("CalDAV Tasks", username)]
+            + keyring_attrs(url, username),
+            input=password, capture_output=True, text=True, timeout=20,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0
+
+
+def keyring_clear(url, username):
+    if not have_secret_tool() or not username or not url:
+        return False
+    try:
+        out = subprocess.run(
+            ["secret-tool", "clear"] + keyring_attrs(url, username),
+            capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0
+
+
+# ---- connection ------------------------------------------------------------
+
+class Connection:
+    def __init__(self, url, username, password, source, cfg=None):
+        self.url = url
+        self.username = username
+        self.password = password
+        self.source = source          # what actually supplied the password
+        self.cfg = cfg or {}
+
+
+def resolve_connection(url, username, auth, cfg, password_override=None):
+    """Work out the URL, username and password. Raises Fail with a fixable message.
+
+    auth: auto (file, then keyring, then pass) / keyring / file / pass.
+    """
+    url = (url or "").strip()
+    username = (username or "").strip()
+    auth = (auth or "auto").strip()
+    if auth not in AUTH_MODES:
+        raise Fail("input", "auth must be one of %s" % ", ".join(AUTH_MODES))
+    if not url:
+        raise Fail("setup", "No task list address saved. " + SETTINGS_HINT)
+    entries = cfg.get("pass") if isinstance(cfg.get("pass"), dict) else {}
+    user_entry = str(entries.get("user") or "").strip()
+    pass_entry = str(entries.get("password") or "").strip()
+    file_password = str((cfg.get("credentials") or {}).get("password") or "")
+
+    if password_override is not None:
+        if not password_override:
+            raise Fail("input", "No password was given")
+        if not username:
+            raise Fail("input", "A username goes with the password. " + SETTINGS_HINT)
+        return Connection(url, username, password_override, "given", cfg)
+
+    if auth == "pass":
+        if not user_entry or not pass_entry:
+            raise Fail("auth", "No pass entries saved. " + SETTINGS_HINT)
+        username = username or pass_show(user_entry)
+        return Connection(url, username, pass_show(pass_entry), "pass", cfg)
+
+    if auth == "file":
+        if not file_password:
+            raise Fail("auth", "No password saved in the settings file. " + SETTINGS_HINT)
+        if not username:
+            raise Fail("auth", "No username saved. " + SETTINGS_HINT)
+        return Connection(url, username, file_password, "file", cfg)
+
+    if auth == "keyring":
+        if not username:
+            raise Fail("auth", "No username saved. " + SETTINGS_HINT)
+        password = keyring_lookup(url, username)
+        if not password:
+            raise Fail("auth", "No password in the keyring for %s. %s" % (username, SETTINGS_HINT))
+        return Connection(url, username, password, "keyring", cfg)
+
+    # auto: the settings file first, then the keyring, then pass entries.
+    if file_password and username:
+        return Connection(url, username, file_password, "file", cfg)
+    password = keyring_lookup(url, username)
+    if password:
+        return Connection(url, username, password, "keyring", cfg)
+    if user_entry and pass_entry:
+        username = username or pass_show(user_entry)
+        return Connection(url, username, pass_show(pass_entry), "pass", cfg)
+    raise Fail("auth", "No password saved yet. " + SETTINGS_HINT)
+
+
+def resolve(a):
+    """Connection for a command, from flags (which override) and the settings file."""
+    cfg = read_config(a.config)
+    entries = cfg.get("pass") if isinstance(cfg.get("pass"), dict) else {}
+    url = a.url or str(cfg.get("url") or "")
+    username = a.username or str(cfg.get("username") or "")
+    auth = a.auth or str(cfg.get("auth") or "auto")
+    # Explicit pass entries mean pass mode, whatever the settings file says.
+    if a.user_entry or a.pass_entry:
+        auth = "pass"
+        entries = {"user": a.user_entry or str(entries.get("user") or ""),
+                   "password": a.pass_entry or str(entries.get("password") or "")}
+        merged = dict(cfg)
+        merged["pass"] = entries
+        cfg = merged
+    return resolve_connection(url, username, auth, cfg)
 
 
 # ---- HTTP ------------------------------------------------------------------
@@ -620,12 +875,356 @@ def propfind_collections(dav, url, depth):
     return status, found
 
 
+def discover_task_lists(dav):
+    """VTODO collections near the configured URL, best effort.
+
+    Ladder: the URL itself, its children, its siblings, then the server root.
+    Deduplicated by href, each with an absolute url.
+    """
+    path = dav.path
+    parent = path.rstrip("/").rsplit("/", 1)[0] + "/"
+    steps = [(dav.url, "0"), (dav.url, "1")]
+    if parent and parent != path:
+        steps.append((dav.origin + parent, "1"))
+    if path != "/":
+        steps.append((dav.origin + "/", "1"))
+    seen, out = set(), []
+    for url, depth in steps:
+        try:
+            status, items = propfind_collections(dav, url, depth)
+        except Fail:
+            continue
+        if status != 207:
+            continue
+        for item in items:
+            href = item["href"]
+            if href in seen or not item["comps"] or "VTODO" not in item["comps"]:
+                continue
+            seen.add(href)
+            out.append({"name": item["name"] or href.rstrip("/").rsplit("/", 1)[-1],
+                        "href": href, "url": dav.origin + href})
+        if out:
+            break
+    return out
+
+
+def check_connection(conn):
+    """PROPFIND the configured collection and describe the result.
+
+    {ok, kind, error, login, collection, reason, suggestedUrl, suggestions}
+    """
+    out = {"ok": False, "kind": "", "error": "", "login": False,
+           "collection": None, "reason": "", "suggestedUrl": "", "suggestions": []}
+    try:
+        dav = Dav(conn.url, conn.username, conn.password)
+        status, found = propfind_collections(dav, dav.url, "0")
+    except Fail as f:
+        out.update(kind=f.kind, error=str(f))
+        return out
+    out["login"] = True
+    here = found[0] if status == 207 and found else None
+    if here and ("VTODO" in here["comps"] or not here["comps"]):
+        out.update(ok=True, collection={"name": here["name"] or dav.path,
+                                        "href": here["href"],
+                                        "url": dav.origin + here["href"]})
+        return out
+    out["reason"] = ("Not found on the server" if status == 404 or not here
+                     else "That collection holds %s, not tasks" % "/".join(here["comps"]))
+    out["suggestions"] = discover_task_lists(dav)
+    if out["suggestions"]:
+        out["suggestedUrl"] = out["suggestions"][0]["url"]
+    return out
+
+
+def connection_fix(kind, username=""):
+    return {
+        "auth": "Check the username and password in the settings. If the account uses two-factor "
+                "login, CalDAV may need an app password.",
+        "network": "Check the network connection, then try again.",
+        "input": "The server address must start with https:// — check it in the settings.",
+    }.get(kind, "Try again later.")
+
+
+# ---- config subcommands ----------------------------------------------------
+
+def config_summary(cfg, path):
+    auth = str(cfg.get("auth") or "auto")
+    url = str(cfg.get("url") or "")
+    username = str(cfg.get("username") or "")
+    out = {
+        "path": path,
+        "exists": os.path.exists(path),
+        "config": redacted_config(cfg),
+        "url": url,
+        "username": username,
+        "auth": auth,
+        "keyringAvailable": have_secret_tool(),
+        "keyringFound": bool(keyring_lookup(url, username)),
+    }
+    if os.path.exists(path):
+        out["mode"] = oct(os.stat(path).st_mode & 0o777)
+    return out
+
+
+def config_show(a):
+    cfg = read_config(a.config)
+    payload = {"ok": True}
+    payload.update(config_summary(cfg, config_path(a.config)))
+    print(json.dumps(payload))
+    return 0
+
+
+def read_stdin_secret():
+    try:
+        data = sys.stdin.read()
+    except OSError:
+        raise Fail("input", "Could not read the password from stdin")
+    secret = data.rstrip("\n")
+    if not secret:
+        raise Fail("input", "No password was given")
+    return secret
+
+
+def config_set(a):
+    cfg = read_config(a.config)
+    url = (a.url or cfg.get("url") or "").strip()
+    username = (a.username or cfg.get("username") or "").strip()
+    auth = (a.auth or cfg.get("auth") or "auto").strip()
+    if auth not in AUTH_MODES:
+        raise Fail("input", "auth must be one of %s" % ", ".join(AUTH_MODES))
+    if not url:
+        raise Fail("input", "A server address is needed")
+    if not url.startswith("https://"):
+        raise Fail("input", "The server address must start with https://")
+
+    entries = cfg.get("pass") if isinstance(cfg.get("pass"), dict) else {}
+    if a.user_entry is not None or a.pass_entry is not None:
+        entries = {"user": a.user_entry if a.user_entry is not None else str(entries.get("user") or ""),
+                   "password": a.pass_entry if a.pass_entry is not None else str(entries.get("password") or "")}
+
+    password = read_stdin_secret() if a.password_stdin else ""
+    if password and auth == "pass":
+        raise Fail("input", "pass keeps the password itself; choose keyring or file to save one here")
+
+    # Where the secret goes: keyring when one is available, else the file.
+    stored = "file"
+    if password:
+        if auth in ("auto", "keyring") and keyring_store(url, username, password):
+            stored = "keyring"
+        else:
+            stored = "file"
+        auth = stored if auth == "auto" else auth
+    elif a.forget_password:
+        keyring_clear(url, username)
+        auth = "auto"
+
+    new = {"version": CONFIG_VERSION, "url": url, "username": username, "auth": auth}
+    if entries.get("user") or entries.get("password"):
+        new["pass"] = {"user": str(entries.get("user") or ""), "password": str(entries.get("password") or "")}
+    if stored == "file" and password:
+        new["credentials"] = {"password": password}
+
+    # Test before keeping it: a wrong server must not overwrite a working one.
+    checks = None
+    if a.test:
+        try:
+            conn = resolve_connection(url, username, auth, new,
+                                     password_override=None if not password else password)
+        except Fail as f:
+            print(json.dumps({"ok": False, "kind": f.kind, "error": str(f)}))
+            return 1
+        result = check_connection(conn)
+        checks = result
+        if not result["ok"]:
+            payload = {"ok": False, "kind": result["kind"] or "setup",
+                       "error": result["error"] or result["reason"] or "The task list could not be checked",
+                       "login": result["login"], "suggestedUrl": result["suggestedUrl"],
+                       "suggestions": result["suggestions"]}
+            print(json.dumps(payload))
+            return 1
+
+    path = write_config(new, a.config)
+    payload = {"ok": True, "storedIn": stored if password else auth, "path": path}
+    payload.update(config_summary(read_config(a.config), path))
+    if checks is not None:
+        payload["collection"] = checks["collection"]
+    print(json.dumps(payload))
+    return 0
+
+
+def config_test(a):
+    cfg = read_config(a.config)
+    url = (a.url or cfg.get("url") or "").strip()
+    username = (a.username or cfg.get("username") or "").strip()
+    auth = (a.auth or cfg.get("auth") or "auto").strip()
+    password = read_stdin_secret() if a.password_stdin else None
+    conn = resolve_connection(url, username, auth, cfg, password_override=password)
+    result = check_connection(conn)
+    payload = {"ok": result["ok"], "url": conn.url, "username": conn.username,
+               "source": conn.source, "login": result["login"],
+               "suggestedUrl": result["suggestedUrl"], "suggestions": result["suggestions"]}
+    if result["ok"]:
+        payload["collection"] = result["collection"]
+    else:
+        payload["kind"] = result["kind"] or "setup"
+        payload["error"] = result["error"] or result["reason"] or "The task list could not be checked"
+        payload["fix"] = connection_fix(payload["kind"])
+    print(json.dumps(payload))
+    return 0 if result["ok"] else 1
+
+
+def config_cmd(a):
+    try:
+        if a.action == "show":
+            return config_show(a)
+        if a.action == "set":
+            return config_set(a)
+        if a.action == "test":
+            return config_test(a)
+    except Fail as f:
+        print(json.dumps({"ok": False, "kind": f.kind, "error": str(f)}))
+        return 1
+    raise Fail("input", "Unknown config action")
+
+
+def lists_cmd(a):
+    try:
+        if getattr(a, "password_stdin", False):
+            cfg = read_config(a.config)
+            conn = resolve_connection(a.url or str(cfg.get("url") or ""),
+                                      a.username or str(cfg.get("username") or ""),
+                                      a.auth or str(cfg.get("auth") or "auto"), cfg,
+                                      password_override=read_stdin_secret())
+        else:
+            conn = resolve(a)
+        dav = Dav(conn.url, conn.username, conn.password)
+        lists = discover_task_lists(dav)
+        print(json.dumps({"ok": True, "url": conn.url, "lists": lists}))
+        return 0
+    except Fail as f:
+        print(json.dumps({"ok": False, "kind": f.kind, "error": str(f), "lists": []}))
+        return 1
+
+
+# ---- export (calinator mirror) ---------------------------------------------
+
+def slugify(text):
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", text or "").strip("-.").lower()
+    return slug[:60] or "tasks"
+
+
+def event_uid(uid):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "", uid or "")[:80]
+    if safe:
+        return safe + "@caldav-tasks"
+    return hashlib.sha1((uid or uuid.uuid4().hex).encode("utf-8")).hexdigest()[:24] + "@caldav-tasks"
+
+
+def mirror_event(task):
+    """One task as an all-day VEVENT, as calendar apps read it."""
+    date = task.get("dueDate") or ""
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return None
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:%s" % PRODID,
+        "CALSCALE:GREGORIAN",
+        "BEGIN:VEVENT",
+        "UID:%s" % event_uid(task.get("uid")),
+        "DTSTAMP:%s" % utc_stamp(),
+        "DTSTART;VALUE=DATE:%s" % date.replace("-", ""),
+        "SUMMARY:%s" % escape(task.get("summary") or "(no title)"),
+        "TRANSP:TRANSPARENT",
+        "CATEGORIES:Tasks",
+        "X-CALDAV-TASKS:1",
+    ]
+    description = task.get("description") or ""
+    if description:
+        lines.append("DESCRIPTION:%s" % escape(description))
+    priority = int(task.get("priority") or 0)
+    if priority:
+        lines.append("PRIORITY:%d" % max(1, min(9, priority)))
+    lines += ["END:VEVENT", "END:VCALENDAR"]
+    return "\r\n".join(fold(l) for l in lines) + "\r\n"
+
+
+def export_cmd(a):
+    try:
+        conn = resolve(a)
+        dav = Dav(conn.url, conn.username, conn.password)
+        status, found = propfind_collections(dav, dav.url, "0")
+        name = (found[0]["name"] if status == 207 and found and found[0]["name"] else "")
+        tasks = list_tasks(dav)
+
+        root = os.path.abspath(os.path.expanduser(a.to))
+        slug = slugify(name or dav.path.rstrip("/").rsplit("/", 1)[-1] or "tasks")
+        folder = os.path.join(root, slug)
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+
+        index_path = os.path.join(folder, ".caldav-tasks-export.json")
+        previous = []
+        try:
+            with open(index_path, encoding="utf-8") as f:
+                previous = list(json.loads(f.read()).get("files") or [])
+        except (OSError, ValueError, AttributeError):
+            previous = []
+
+        written, skipped = [], 0
+        for task in tasks:
+            if task.get("done") and not a.include_completed:
+                skipped += 1
+                continue
+            ics = mirror_event(task)
+            if ics is None:
+                skipped += 1
+                continue
+            fname = re.sub(r"[^A-Za-z0-9._-]", "", str(task.get("uid") or ""))[:80] or hashlib.sha1(repr(task).encode()).hexdigest()[:16]
+            fname += ".ics"
+            target = os.path.join(folder, fname)
+            tmp = target + ".tmp"
+            with open(tmp, "w", encoding="utf-8", newline="") as f:
+                f.write(ics)
+            os.replace(tmp, target)
+            written.append(fname)
+
+        removed = 0
+        for stale in previous:
+            if stale in written:
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9._-]+\.ics", stale or ""):
+                continue
+            stale_path = os.path.join(folder, stale)
+            try:
+                os.unlink(stale_path)
+                removed += 1
+            except OSError:
+                pass
+
+        display = "%s (read-only)" % (name or "Tasks")
+        with open(os.path.join(folder, "displayname"), "w", encoding="utf-8") as f:
+            f.write(display + "\n")
+        with open(os.path.join(folder, "color"), "w", encoding="utf-8") as f:
+            f.write("#7aa2f7\n")
+        with open(index_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"version": 1, "files": written}, indent=1) + "\n")
+
+        print(json.dumps({"ok": True, "dir": root, "calendar": folder,
+                          "displayname": display, "written": len(written),
+                          "removed": removed, "skipped": skipped}))
+        return 0
+    except Fail as f:
+        print(json.dumps({"ok": False, "kind": f.kind, "error": str(f)}))
+        return 1
+
+
 class Doctor:
     def __init__(self, a, interactive):
         self.a = a
         self.interactive = interactive
         self.checks = []
         self.suggested_url = ""
+        self.server_line = ""
 
     def add(self, cid, label, status, detail="", fix=""):
         self.checks.append({"id": cid, "label": label, "status": status,
@@ -656,6 +1255,21 @@ class Doctor:
             return None, out.stderr or ""
         return out.stdout.split("\n", 1)[0].strip(), ""
 
+    def pass_checks(self, cfg):
+        """Only reachable once resolve() has already read the entries."""
+        entries = cfg.get("pass") if isinstance(cfg.get("pass"), dict) else {}
+        user_entry = self.a.user_entry or str(entries.get("user") or "")
+        pass_entry = self.a.pass_entry or str(entries.get("password") or "")
+        self.add("pass", "pass (password store) installed",
+                 "ok" if shutil.which("pass") else "fail",
+                 fix="Install it: sudo pacman -S pass")
+        self.add("passUser", "pass entry %s" % (user_entry or "(not set)"),
+                 "ok" if user_entry else "fail",
+                 fix="Set the username entry in the settings, or switch to the keyring.")
+        self.add("passPassword", "pass entry %s" % (pass_entry or "(not set)"),
+                 "ok" if pass_entry else "fail",
+                 fix="Set the password entry in the settings, or switch to the keyring.")
+
     def run(self):
         a = self.a
         v = sys.version_info
@@ -663,117 +1277,74 @@ class Doctor:
                  "ok" if v >= (3, 9) else "fail",
                  fix="Python 3.9 or newer is needed: sudo pacman -S python")
 
-        have_pass = shutil.which("pass") is not None
-        have_gpg = shutil.which("gpg") is not None
-        self.add("pass", "pass (password store) installed", "ok" if have_pass else "fail",
-                 fix="Install it: omarchy-pkg-add pass  (or: sudo pacman -S pass)")
-        self.add("gpg", "GnuPG installed", "ok" if have_gpg else "fail",
-                 fix="Install it: omarchy-pkg-add gnupg")
-
-        store = store_dir()
-        store_ok = os.path.isfile(os.path.join(store, ".gpg-id"))
-        if have_pass:
-            self.add("store", "Password store at %s" % store.replace(os.path.expanduser("~"), "~"),
-                     "ok" if store_ok else "fail",
-                     fix="Copy or clone your password store to %s (e.g. git clone <your-store-repo> %s)" % (store, store))
-        else:
-            self.skip("store", "Password store")
-
-        entries_ok = store_ok
-        for cid, entry in (("userEntry", a.user_entry), ("passEntry", a.pass_entry)):
-            label = "pass entry %s" % entry
-            if not store_ok:
-                self.skip(cid, label)
-                continue
-            present = os.path.isfile(os.path.join(store, entry + ".gpg"))
-            what = "your CalDAV username" if cid == "userEntry" else "your CalDAV password (or app password)"
-            entries_ok &= self.add(cid, label, "ok" if present else "fail",
-                                   fix="Add it: pass insert %s   (store %s)" % (entry, what))
-
-        key_ok = False
-        if entries_ok and have_gpg:
-            ids = nearest_gpg_id(store, a.pass_entry)
-            key_ok = any(subprocess.run(["gpg", "--batch", "--list-secret-keys", i],
-                                        capture_output=True).returncode == 0 for i in ids)
-            self.add("key", "GPG secret key for %s" % (", ".join(ids) or "the store"),
-                     "ok" if key_ok else "fail",
-                     fix="Import your private key on this machine: gpg --import private-key.asc, then trust it: gpg --edit-key %s trust" % (ids[0] if ids else "<id>"))
-        else:
-            self.skip("key", "GPG secret key")
-
-        user = password = None
-        if key_ok:
-            user, err1 = self.pass_entry(a.user_entry)
-            password, err2 = (self.pass_entry(a.pass_entry) if user else (None, ""))
-            if user and password:
-                self.add("unlock", "Credentials readable from pass", "ok")
-            else:
-                err = err1 or err2
-                locked = "timeout" in err or "pinentry" in err.lower() or "ioctl" in err or "cancel" in err.lower()
-                self.add("unlock", "Credentials readable from pass", "fail",
-                         detail="GPG is locked" if locked else err.strip().splitlines()[-1] if err.strip() else "",
-                         fix=("Unlock GPG once: run this check in a terminal (it will ask for your passphrase), or run: pass show %s" % a.user_entry)
-                         if locked or not self.interactive else "Check that the entries decrypt: pass show %s" % a.user_entry)
-        else:
-            self.skip("unlock", "Credentials readable from pass")
-
-        if not (user and password):
+        path = config_path(a.config)
+        try:
+            cfg = read_config(a.config)
+        except Fail as f:
+            self.add("settings", "Settings file", "fail", detail=str(f),
+                     fix="Fix or delete %s, then check again." % path)
+            self.skip("auth", "Credentials")
             self.skip("login", "Signed in to the CalDAV server")
             self.skip("collection", "Tasks collection")
             return
 
-        if not a.url:
-            self.add("login", "Task list URL", "fail", detail="collectionUrl is not set",
-                     fix="Set it: omarchy bar set %s collectionUrl https://<server>/<user>/<list>/" % PLUGIN_ID)
+        exists = os.path.exists(path)
+        mode = oct(os.stat(path).st_mode & 0o777) if exists else ""
+        has_file_password = bool((cfg.get("credentials") or {}).get("password"))
+        self.add("settings", "Settings file", "ok",
+                 detail=path if exists else "%s (not created yet)" % path)
+        if exists and has_file_password and mode not in ("0o600", "0o400", "0o700"):
+            self.add("settingsPerms", "Settings file is private", "fail", detail="mode %s" % mode,
+                     fix="Run: chmod 600 %s" % path)
+
+        self.server_line = a.url or str(cfg.get("url") or "") or "no server saved yet"
+        try:
+            conn = resolve(a)
+        except Fail as f:
+            message = str(f)
+            fix = SETTINGS_HINT
+            if "`pass`" in message or "GPG" in message or "from pass" in message:
+                fix = ("Unlock GPG once by running this check in a terminal, "
+                       "or switch to the keyring in the settings.")
+            self.add("auth", "Credentials", "fail", detail=message, fix=fix)
+            self.skip("login", "Signed in to the CalDAV server")
             self.skip("collection", "Tasks collection")
             return
 
-        try:
-            dav = Dav(a.url, user, password)
-            status, found = propfind_collections(dav, dav.url, "0")
-        except Fail as f:
-            fix = {
-                "auth": "Check the password in %s. If your account uses two-factor login, CalDAV may need an app password." % a.pass_entry,
-                "network": "Check the network connection, then try again.",
-                "input": "Set an https:// URL: omarchy bar set %s collectionUrl https://<server>/<user>/<list>/" % PLUGIN_ID,
-            }.get(f.kind, "Try again later.")
-            self.add("login", "Signed in to the CalDAV server", "fail", detail=str(f), fix=fix)
+        self.server_line = "%s  (password from %s)" % (
+            conn.url, {"keyring": "the keyring", "file": "the settings file",
+                       "pass": "pass", "given": "the command line"}.get(conn.source, conn.source))
+        self.add("auth", "Credentials", "ok",
+                 detail={"keyring": "read from the keyring",
+                         "file": "read from the settings file",
+                         "pass": "read from pass",
+                         "given": "given on the command line"}.get(conn.source, conn.source))
+        if conn.source == "keyring":
+            self.add("keyring", "secret-tool (keyring)", "ok" if have_secret_tool() else "fail",
+                     fix="Install libsecret (sudo pacman -S libsecret), or save the password in the settings file instead.")
+        elif conn.source == "pass":
+            self.pass_checks(cfg)
+
+        result = check_connection(conn)
+        if not result["login"]:
+            self.add("login", "Signed in to the CalDAV server", "fail",
+                     detail=result["error"], fix=connection_fix(result["kind"]))
             self.skip("collection", "Tasks collection")
             return
         self.add("login", "Signed in to the CalDAV server", "ok")
-
-        here = found[0] if status == 207 and found else None
-        if here and ("VTODO" in here["comps"] or not here["comps"]):
-            self.add("collection", "Tasks collection “%s”" % (here["name"] or dav.path), "ok")
+        if result["ok"]:
+            self.add("collection", "Tasks collection \u201c%s\u201d" % result["collection"]["name"], "ok")
             return
 
-        # Wrong or missing collection: look for task lists next to it.
-        suggestions = []
-        homes = []
-        parent = dav.path.rstrip("/").rsplit("/", 1)[0] + "/"
-        for home in (parent,):
-            if home not in homes and home != dav.path:
-                homes.append(home)
-        for home in homes:
-            try:
-                st, items = propfind_collections(dav, dav.origin + home, "1")
-            except Fail:
-                continue
-            for item in items:
-                if "VTODO" in item["comps"] and item["href"] != home:
-                    suggestions.append(item)
-            if suggestions:
-                break
-        reason = "Not found on the server" if status == 404 or not here else "That collection holds %s, not tasks" % "/".join(here["comps"])
-        if suggestions:
-            best = suggestions[0]
-            self.suggested_url = dav.origin + best["href"]
-            names = ", ".join("%s (%s)" % (s["name"] or "?", s["href"]) for s in suggestions[:4])
-            self.add("collection", "Tasks collection", "fail", detail="%s. Task lists found: %s" % (reason, names),
-                     fix="Use it: omarchy bar set %s collectionUrl %s" % (PLUGIN_ID, self.suggested_url))
+        self.suggested_url = result["suggestedUrl"]
+        if result["suggestions"]:
+            names = ", ".join("%s (%s)" % (s["name"] or "?", s["href"]) for s in result["suggestions"][:4])
+            self.add("collection", "Tasks collection", "fail",
+                     detail="%s. Task lists found: %s" % (result["reason"], names),
+                     fix="Pick one in the settings: \u201c%s\u201d." % result["suggestions"][0]["name"])
         else:
-            self.add("collection", "Tasks collection", "fail", detail=reason,
-                     fix="Create a task list on the server (e.g. from Tasks.org), then run this check again.")
+            self.add("collection", "Tasks collection", "fail", detail=result["reason"],
+                     fix="Create a task list on the server (e.g. from Tasks.org), then check again.")
 
     def ok(self):
         return all(c["status"] == "ok" for c in self.checks)
@@ -784,7 +1355,7 @@ class Doctor:
             return "\033[%sm%s\033[0m" % (code, s) if color else s
         marks = {"ok": c("32", "✓"), "fail": c("31", "✗"), "skip": c("2", "–")}
         print(c("1", "CalDAV Tasks – setup check"))
-        print(c("2", "collection: %s" % self.a.url))
+        print(c("2", self.server_line or "no server saved yet"))
         print()
         for chk in self.checks:
             line = "  %s %s" % (marks.get(chk["status"], "?"), chk["label"])
@@ -802,7 +1373,9 @@ class Doctor:
 
 
 def doctor(a):
-    d = Doctor(a, interactive=not a.json and sys.stdin.isatty())
+    global INTERACTIVE
+    INTERACTIVE = not a.json and sys.stdin.isatty()
+    d = Doctor(a, interactive=INTERACTIVE)
     try:
         d.run()
     except Exception as e:  # report, never trace back into the UI
@@ -817,13 +1390,22 @@ def doctor(a):
 
 # ---- entry -----------------------------------------------------------------
 
-def main(argv):
+def build_parser():
     ap = argparse.ArgumentParser(prog="caldav-tasks")
-    ap.add_argument("--url", default=DEFAULT_URL)
-    ap.add_argument("--user-entry", default=DEFAULT_USER_ENTRY)
-    ap.add_argument("--pass-entry", default=DEFAULT_PASS_ENTRY)
+    ap.add_argument("--config", default=None, help="settings file (default: %s)" % config_path())
+    ap.add_argument("--url", default="", help="task list address (overrides the settings file)")
+    ap.add_argument("--username", default="", help="CalDAV username (overrides the settings file)")
+    ap.add_argument("--auth", default="", choices=["", "auto", "keyring", "file", "pass"],
+                    help="where the password lives")
+    # Kept for one release: the old flags still work as overrides.
+    ap.add_argument("--user-entry", default="", help="pass entry for the username (legacy)")
+    ap.add_argument("--pass-entry", default="", help="pass entry for the password (legacy)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list")
+    listsp = sub.add_parser("lists")
+    listsp.add_argument("--password-stdin", action="store_true")
+    listsp.add_argument("--url", default=None, dest="cfg_url")
+    listsp.add_argument("--username", default=None, dest="cfg_username")
     for name in ("create", "update"):
         p = sub.add_parser(name)
         if name == "update":
@@ -843,15 +1425,55 @@ def main(argv):
             p.add_argument("--cascade", action="store_true", help="delete subtasks too")
     p = sub.add_parser("doctor")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("export", help="write tasks as .ics for a calendar app")
+    p.add_argument("--to", required=True, help="folder to write the calendar into")
+    p.add_argument("--include-completed", action="store_true")
+    cfg = sub.add_parser("config", help="show, set or test the connection")
+    actions = cfg.add_subparsers(dest="action", required=True)
+    actions.add_parser("show")
+    setp = actions.add_parser("set")
+    setp.add_argument("--url", default=None, dest="cfg_url")
+    setp.add_argument("--username", default=None, dest="cfg_username")
+    setp.add_argument("--auth", choices=list(AUTH_MODES))
+    setp.add_argument("--password-stdin", action="store_true")
+    setp.add_argument("--forget-password", action="store_true")
+    setp.add_argument("--user-entry", default=None, dest="cfg_user_entry")
+    setp.add_argument("--pass-entry", default=None, dest="cfg_pass_entry")
+    setp.add_argument("--test", action="store_true")
+    testp = actions.add_parser("test")
+    testp.add_argument("--url", default=None, dest="cfg_url")
+    testp.add_argument("--username", default=None, dest="cfg_username")
+    testp.add_argument("--auth", choices=list(AUTH_MODES))
+    testp.add_argument("--password-stdin", action="store_true")
+    return ap
+
+
+def main(argv):
+    ap = build_parser()
     a = ap.parse_args(argv)
+
+    # The nested config parsers use their own names for the legacy entries.
+    # A --url / --username given after the subcommand wins over the global one.
+    if getattr(a, "cfg_url", None) is not None:
+        a.url = a.cfg_url
+    if getattr(a, "cfg_username", None) is not None:
+        a.username = a.cfg_username
+    if a.cmd == "config" and a.action == "set":
+        a.user_entry = a.cfg_user_entry
+        a.pass_entry = a.cfg_pass_entry
 
     if a.cmd == "doctor":
         return doctor(a)
+    if a.cmd == "config":
+        return config_cmd(a)
+    if a.cmd == "lists":
+        return lists_cmd(a)
+    if a.cmd == "export":
+        return export_cmd(a)
 
     try:
-        if not a.url:
-            raise Fail("setup", "No task list URL set (collectionUrl)")
-        dav = Dav(a.url, pass_show(a.user_entry), pass_show(a.pass_entry))
+        conn = resolve(a)
+        dav = Dav(conn.url, conn.username, conn.password)
         error = None
         try:
             {"list": lambda: None, "create": create_task, "update": update_task,
